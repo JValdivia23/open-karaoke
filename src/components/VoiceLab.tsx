@@ -183,7 +183,7 @@ export function VoiceLab() {
             </button>
           </div>
         </div>
-        <PitchGraph />
+        <PitchGraph mode="lab" />
         <div className="lab-cards">
           <TakeCard />
           <DroneCard />

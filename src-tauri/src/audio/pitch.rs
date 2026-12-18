@@ -44,10 +44,16 @@ pub struct PitchDetector {
 
 impl PitchDetector {
     pub fn new(fs: f32) -> Self {
+        let window = ((fs * 0.032) as usize).max(512) & !1;
+        let hop = (window / 8).max(64);
+        Self::with_hop(fs, hop)
+    }
+
+    pub fn with_hop(fs: f32, hop: usize) -> Self {
         // ~32 ms window: enough for two periods of a low male voice while
         // keeping the onset lag of the estimate small.
         let window = ((fs * 0.032) as usize).max(512) & !1;
-        let hop = (window / 8).max(64);
+        let hop = hop.max(64);
         let n = window * 2;
         let mut planner = RealFftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(n);

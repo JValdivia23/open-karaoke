@@ -4,6 +4,7 @@ import {
   onSeparateDone,
   onSeparateError,
   onSeparateProgress,
+  onSongMelody,
   type CatalogTrack,
   type Lyrics,
   type SeparateProgress,
@@ -101,6 +102,7 @@ export async function openCatalogTrack(track: CatalogTrack, overrideSourcePath?:
     sourcePath: overrideSourcePath ?? null,
     catalogTrackId: track.id,
     separation: null,
+    melody: null,
     userOffset: track.userOffset ?? 0,
     keyAuto: true,
     busy: null,
@@ -162,6 +164,7 @@ export async function openSong(meta: SongMeta) {
     sourcePath: null,
     catalogTrackId: savedCatalog?.id ?? null,
     separation: null,
+    melody: null,
     userOffset: savedCatalog?.userOffset ?? 0,
     keyAuto: true,
     busy: null,
@@ -243,6 +246,11 @@ async function separateIntoStage(path: string, sourceId: string, token: number, 
     applySongKey(info);
     // Cached or catalog songs come back complete; otherwise wait for the head start.
     st().patchSong(info.separating ? { info } : { info, phase: "ready", separation: null });
+    if (!st().song?.melody) {
+      api.songMelody().then((m) => {
+        if (isCurrent(token) && m) st().patchSong({ melody: m });
+      }).catch(() => {});
+    }
   } catch (e) {
     if (!isCurrent(token) || errorText(e) === "superseded") return;
     if (path) {
@@ -307,8 +315,13 @@ export function listenForSeparation() {
     void api.pause();
     void fallBackToRemover(song.sourcePath, message, job);
   });
+  const melody = onSongMelody(({ job, melody }) => {
+    const song = st().song;
+    if (job !== loadToken || !song) return;
+    st().patchSong({ melody });
+  });
   return () => {
-    for (const un of [progress, done, failed]) void un.then((f) => f());
+    for (const un of [progress, done, failed, melody]) void un.then((f) => f());
   };
 }
 

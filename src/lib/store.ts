@@ -5,7 +5,7 @@ import {
   type CatalogData,
   type CatalogStatus,
   type Lyrics,
-  type PitchPoint,
+  type ReferenceMelody,
   type Score,
   type SeparateProgress,
   type SongInfo,
@@ -50,6 +50,8 @@ export interface SongState {
   catalogTrackId: string | null;
   /** Live AI separation progress; null when not separating. */
   separation: SeparateProgress | null;
+  /** Ground-truth melody extracted from the isolated vocal stem. */
+  melody: ReferenceMelody | null;
   /** Manual lyric nudge, seconds (positive = lyrics later). */
   userOffset: number;
   /** Autotune key follows the detected song key. */
@@ -351,8 +353,9 @@ export function songTime(): number {
 
 // ---------------------------------------------------------------- pitch --
 
-/** Pitch history; element 0 is wall-clock seconds (performance.now). */
-export const pitchTrail: PitchPoint[] = [];
+/** Pitch history: [wallSec, sungMidi, tunedMidi, targetNote, voiced, songSec] */
+export type TrailPoint = [number, number, number, number, number, number];
+export const pitchTrail: TrailPoint[] = [];
 const PITCH_HOP = 0.004;
 
 export function resetPitchTrail() {
@@ -364,11 +367,13 @@ export function handleTick(t: Tick) {
   clock.at = performance.now();
   clock.playing = t.playing;
   if (t.pitch.length) {
-    // Re-stamp on a wall clock (one analysis hop ≈ 4 ms apart) so the graph
-    // keeps scrolling while the song is paused.
+    // Keep both wall-clock time (for Voice Lab / paused mic check) and exact
+    // song time (for locking the past trail to the scrolling reference notes).
     const wall = performance.now() / 1000;
     const n = t.pitch.length;
-    t.pitch.forEach((p, k) => pitchTrail.push([wall - (n - 1 - k) * PITCH_HOP, p[1], p[2], p[3], p[4]]));
+    t.pitch.forEach((p, k) =>
+      pitchTrail.push([wall - (n - 1 - k) * PITCH_HOP, p[1], p[2], p[3], p[4], p[0]]),
+    );
     if (pitchTrail.length > 3000) pitchTrail.splice(0, pitchTrail.length - 3000);
   }
   const s = useStore.getState();

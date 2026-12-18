@@ -4,7 +4,7 @@
 //! `~/Music/Open Karaoke/Catalog`) with lossless FLAC stems, synced lyrics,
 //! detected key, lyric timing offset, favorites, and user playlists.
 
-use crate::audio::analysis::KeyEstimate;
+use crate::audio::analysis::{KeyEstimate, ReferenceMelody};
 use crate::audio::decode;
 use crate::meta::Lyrics;
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,27 @@ pub fn track_dir(catalog_dir: &Path, track_id: &str) -> Result<PathBuf, String> 
 pub fn flac_stem_paths(catalog_dir: &Path, track_id: &str) -> Result<(PathBuf, PathBuf), String> {
     let dir = track_dir(catalog_dir, track_id)?;
     Ok((dir.join("instrumental.flac"), dir.join("vocals.flac")))
+}
+
+pub fn melody_path(catalog_dir: &Path, track_id: &str) -> Result<PathBuf, String> {
+    Ok(track_dir(catalog_dir, track_id)?.join("melody.json"))
+}
+
+pub fn read_melody(catalog_dir: &Path, track_id: &str) -> Option<ReferenceMelody> {
+    let path = melody_path(catalog_dir, track_id).ok()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn write_melody(catalog_dir: &Path, track_id: &str, melody: &ReferenceMelody) -> Result<(), String> {
+    let path = melody_path(catalog_dir, track_id)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.part");
+    let json = serde_json::to_string(melody).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 /// Locate stems for `track_id` in the catalog (prefers FLAC, falls back to WAV).

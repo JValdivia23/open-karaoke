@@ -39,6 +39,18 @@ export interface KeyEstimate {
   confidence: number;
 }
 
+export interface MelodyNote {
+  start: number;
+  end: number;
+  midi: number;
+}
+
+export interface ReferenceMelody {
+  hopSec: number;
+  contour: number[];
+  notes: MelodyNote[];
+}
+
 export interface SongInfo {
   duration: number;
   sourceDuration: number;
@@ -212,6 +224,7 @@ export const api = {
   stemsCached: (ids: string[]) => invoke<string[]>("stems_cached", { ids }),
   songVocalRemoval: (path: string) => invoke<SongInfo>("song_vocal_removal", { path }),
   songTransform: (semitones: number, tempo: number) => invoke<SongInfo>("song_transform", { semitones, tempo }),
+  songMelody: () => invoke<ReferenceMelody | null>("song_melody"),
   songUnload: () => invoke<void>("song_unload"),
   play: () => invoke<void>("transport_play"),
   pause: () => invoke<void>("transport_pause"),
@@ -268,6 +281,10 @@ export function onSeparateDone(cb: (e: { job: number; info: SongInfo }) => void)
 
 export function onSeparateError(cb: (e: { job: number; message: string }) => void) {
   return listen<{ job: number; message: string }>("separate://error", (e) => cb(e.payload));
+}
+
+export function onSongMelody(cb: (e: { job: number; melody: ReferenceMelody }) => void) {
+  return listen<{ job: number; melody: ReferenceMelody }>("song://melody", (e) => cb(e.payload));
 }
 
 export function onDownloadProgress(cb: (p: { id: string; fraction: number }) => void) {

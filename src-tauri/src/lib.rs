@@ -4,7 +4,7 @@ mod meta;
 mod tools;
 mod youtube;
 
-use audio::analysis::{self, KeyEstimate};
+use audio::analysis::{self, KeyEstimate, ReferenceMelody};
 use audio::decode::ProbedAudio;
 use audio::engine::{self, AudioStatus, Buf, DeviceChoice, DeviceList, Engine, Track};
 use audio::separate::{Growing, GrowingWriter, Separator, MODEL, MODEL_RATE};
@@ -46,11 +46,20 @@ struct Song {
     job: u32,
 }
 
+#[derive(Default)]
+struct MelodyState {
+    source_id: Option<String>,
+    melody: Option<ReferenceMelody>,
+    semitones: f32,
+    tempo: f32,
+}
+
 struct AppState {
     engine: Arc<Engine>,
     dirs: Dirs,
     catalog: Arc<Mutex<CatalogStore>>,
     song: Mutex<Song>,
+    melody: Arc<Mutex<MelodyState>>,
     /// Bumped whenever the loaded audio changes; stale background work is dropped.
     generation: Arc<AtomicU32>,
     /// The AI model, loaded once and reused for every song.
@@ -214,6 +223,13 @@ struct SeparateError {
     message: String,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct MelodyUpdate {
+    job: u32,
+    melody: ReferenceMelody,
+}
+
 /// Build the karaoke track from the original recording: the AI model splits
 /// it into instrumental and vocals. Returns as soon as playback can begin;
 /// the rest is separated in the background ("separate://progress", then
@@ -233,21 +249,43 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
     let fresh = |s: &AppState| s.generation.load(Relaxed) == gen;
 
     // Prefer permanent catalog stems (lossless FLAC) over the auto-pruned cache.
-    let catalog_stems = state.catalog.lock().unwrap().find_stems_for_source(&id);
+    let (catalog_stems, catalog_mel_info) = {
+        let cat = state.catalog.lock().unwrap();
+        let stems = cat.find_stems_for_source(&id);
+        let mel_info = cat.find_track_id_for_source(&id).map(|tid| (cat.dir.clone(), tid));
+        (stems, mel_info)
+    };
     let existing_stems = catalog_stems.or_else(|| (inst_wav.is_file() && vox_wav.is_file()).then_some((inst_wav.clone(), vox_wav.clone())));
 
     if let Some((inst_file, vox_file)) = existing_stems {
-        let (inst, vox, key) = blocking(move || -> Res<_> {
+        let (inst, vox, key, melody) = blocking(move || -> Res<_> {
             let inst = audio::decode::decode_file(&inst_file, sr)?;
             let vox = audio::decode::decode_file(&vox_file, sr)?;
             let full: Vec<f32> = inst.iter().zip(&vox).map(|(a, b)| a + b).collect();
             let key = analysis::detect_key(&analysis::mono(&full), sr);
-            Ok((inst, vox, key))
+            let melody = catalog_mel_info
+                .as_ref()
+                .and_then(|(dir, tid)| catalog::read_melody(dir, tid))
+                .unwrap_or_else(|| {
+                    let m = analysis::extract_melody(&vox, sr);
+                    if let Some((dir, tid)) = &catalog_mel_info {
+                        let _ = catalog::write_melody(dir, tid, &m);
+                    }
+                    m
+                });
+            Ok((inst, vox, key, melody))
         })
         .await??;
         if !fresh(&state) {
             return Err("superseded".into());
         }
+        *state.melody.lock().unwrap() = MelodyState {
+            source_id: Some(id.clone()),
+            melody: Some(melody.clone()),
+            semitones: 0.0,
+            tempo: 1.0,
+        };
+        let _ = app.emit("song://melody", MelodyUpdate { job, melody });
         *state.song.lock().unwrap() = Song {
             source: (!path.is_empty()).then(|| path.into()),
             source_id: Some(id),
@@ -263,6 +301,8 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
         state.engine.set_track(None, 0);
         return apply_track(&state).await;
     }
+
+    *state.melody.lock().unwrap() = MelodyState { source_id: Some(id.clone()), melody: None, semitones: 0.0, tempo: 1.0 };
 
     if !audio::separate::AVAILABLE {
         return Err(audio::separate::UNAVAILABLE.into());
@@ -394,9 +434,16 @@ impl SeparationJob {
         let result = Self::stream(&app, &state, &mut sep, job, gen, &mix, sr, &mut inst_w, &mut vox_w);
         // Keep the model loaded for the next song, whatever happened.
         *separator.lock().unwrap() = Some(sep);
-        let (inst_all, vox_all) = result?;
+        let (inst_all, vox_all, melody) = result?;
         inst_w.finish();
         vox_w.finish();
+
+        {
+            let mut ms = state.melody.lock().unwrap();
+            ms.source_id = Some(source_id.clone());
+            ms.melody = Some(melody.clone());
+        }
+        let _ = app.emit("song://melody", MelodyUpdate { job, melody: melody.clone() });
 
         // If this track belongs to the permanent catalog, write lossless FLAC
         // stems directly into the catalog folder; otherwise write to the cache.
@@ -405,6 +452,7 @@ impl SeparationJob {
             cat.find_track_id_for_source(&source_id).map(|tid| (cat.dir.clone(), tid))
         };
         if let Some((cat_dir, track_id)) = catalog_target {
+            let _ = catalog::write_melody(&cat_dir, &track_id, &melody);
             if let Ok((_, _, bytes)) = catalog::write_flac_stems(&cat_dir, &track_id, &inst_all, &vox_all, MODEL_RATE) {
                 let dur = (inst_all.len() / 2) as f64 / MODEL_RATE as f64;
                 let _ = state.catalog.lock().unwrap().mark_stems_ready(&track_id, Some(key), Some(dur), bytes, "flac");
@@ -431,9 +479,10 @@ impl SeparationJob {
         sr: u32,
         inst_w: &mut GrowingWriter,
         vox_w: &mut GrowingWriter,
-    ) -> Res<(Vec<f32>, Vec<f32>)> {
+    ) -> Res<(Vec<f32>, Vec<f32>, ReferenceMelody)> {
         let mut rs_inst = audio::decode::StreamResampler::new(MODEL_RATE, sr)?;
         let mut rs_vox = audio::decode::StreamResampler::new(MODEL_RATE, sr)?;
+        let mut mel_ex = analysis::MelodyExtractor::new(MODEL_RATE);
         let mut inst_all = Vec::with_capacity(mix.len());
         let mut vox_all = Vec::with_capacity(mix.len());
         let (mut out, mut vox) = (Vec::new(), Vec::new());
@@ -448,6 +497,7 @@ impl SeparationJob {
             vox.extend(seg.iter().enumerate().map(|(i, &v)| mix[base + i] - v));
             inst_all.extend_from_slice(seg);
             vox_all.extend_from_slice(&vox);
+            mel_ex.push_stereo(&vox);
             for (rs, src, w) in [(&mut rs_inst, seg, &mut *inst_w), (&mut rs_vox, &vox[..], &mut *vox_w)] {
                 if let Err(e) = rs.push(src, &mut out) {
                     failure = Some(e);
@@ -455,6 +505,9 @@ impl SeparationJob {
                 }
                 w.append(&out);
             }
+            let snap = mel_ex.snapshot();
+            state.melody.lock().unwrap().melody = Some(snap.clone());
+            let _ = app.emit("song://melody", MelodyUpdate { job, melody: snap });
             let ready = inst_all.len() as f64 / 2.0 / MODEL_RATE as f64;
             let speed = ready / started.elapsed().as_secs_f64().max(1e-3);
             let _ = app.emit("separate://progress", SeparateProgress { job, fraction: fraction as f64, ready, speed });
@@ -465,7 +518,8 @@ impl SeparationJob {
         inst_w.append(&out);
         rs_vox.flush(&mut out)?;
         vox_w.append(&out);
-        Ok((inst_all, vox_all))
+        let final_melody = mel_ex.snapshot();
+        Ok((inst_all, vox_all, final_melody))
     }
 }
 
@@ -499,6 +553,7 @@ async fn song_vocal_removal(state: State<'_, AppState>, path: String) -> Res<Son
     if state.generation.load(Relaxed) != gen {
         return Err("superseded".into());
     }
+    *state.melody.lock().unwrap() = MelodyState::default();
     *state.song.lock().unwrap() = Song {
         source: Some(path.into()),
         inst: Some(Arc::new(inst)),
@@ -516,15 +571,26 @@ async fn song_vocal_removal(state: State<'_, AppState>, path: String) -> Res<Son
 
 #[tauri::command]
 async fn song_transform(state: State<'_, AppState>, semitones: f32, tempo: f32) -> Res<SongInfo> {
-    {
+    let (semis, tmp) = {
         let mut s = state.song.lock().unwrap();
         if s.separating.is_some() {
             return Err("Key and tempo changes unlock once the vocals are separated.".into());
         }
         s.semitones = semitones.clamp(-12.0, 12.0);
         s.tempo = tempo.clamp(0.5, 1.5);
+        (s.semitones, s.tempo)
+    };
+    {
+        let mut ms = state.melody.lock().unwrap();
+        ms.semitones = semis;
+        ms.tempo = tmp;
     }
     apply_track(&state).await
+}
+
+#[tauri::command]
+fn song_melody(state: State<'_, AppState>) -> Option<ReferenceMelody> {
+    state.melody.lock().unwrap().melody.clone()
 }
 
 #[tauri::command]
@@ -533,6 +599,7 @@ fn song_unload(state: State<'_, AppState>) {
     state.engine.pause();
     state.engine.set_track(None, 0);
     *state.song.lock().unwrap() = Song::default();
+    *state.melody.lock().unwrap() = MelodyState::default();
 }
 
 // ------------------------------------------------------------- transport --
@@ -843,6 +910,18 @@ async fn catalog_save_track(app: AppHandle, state: State<'_, AppState>, req: Sav
         has_stems: false,
     };
     let saved = state.catalog.lock().unwrap().upsert_track(track)?;
+    // Also persist the extracted reference melody if we have it for this source.
+    let mel_to_save = {
+        let ms = state.melody.lock().unwrap();
+        if ms.source_id.as_deref() == Some(saved.source_id.as_str()) {
+            ms.melody.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(mel) = mel_to_save {
+        let _ = catalog::write_melody(&cat_dir, &saved.id, &mel);
+    }
     let _ = app.emit("catalog://updated", ());
     Ok(saved)
 }
@@ -993,7 +1072,7 @@ struct Score {
     streak: u32,
 }
 
-fn spawn_ticker(app: AppHandle, engine: Arc<Engine>, generation: Arc<AtomicU32>) {
+fn spawn_ticker(app: AppHandle, engine: Arc<Engine>, generation: Arc<AtomicU32>, melody_state: Arc<Mutex<MelodyState>>) {
     std::thread::Builder::new()
         .name("ui-ticker".into())
         .spawn(move || {
@@ -1014,16 +1093,31 @@ fn spawn_ticker(app: AppHandle, engine: Arc<Engine>, generation: Arc<AtomicU32>)
                     seen_gen = gen;
                     score = Score::default();
                     acc_sum = 0.0;
+                    held = 0;
                 }
                 last_pos = pos;
 
                 let mut pitch = Vec::new();
                 if let Some(cons) = engine.frames.lock().unwrap().as_mut() {
+                    let mel_guard = melody_state.lock().unwrap();
+                    let mel_ref = mel_guard.melody.as_ref();
+                    let semis = mel_guard.semitones;
+                    let tempo = if mel_guard.tempo > 0.0 { mel_guard.tempo } else { 1.0 };
                     while let Some(f) = cons.try_pop() {
                         let fr = f.frame;
                         if fr.voiced && playing {
-                            let dev = (fr.input - fr.target as f32).abs();
-                            let acc = (1.0 - dev / 0.5).clamp(0.0, 1.0);
+                            let song_sec = f.pos as f64 / sr;
+                            let orig_sec = song_sec * tempo as f64;
+                            let acc = if let Some(ref_m) = mel_ref.and_then(|m| m.pitch_at(orig_sec)) {
+                                // Melody-guided scoring (octave-flexible so singing an octave
+                                // higher or lower for your vocal range still counts).
+                                let diff = fr.input - (ref_m + semis);
+                                let dev = (diff - (diff / 12.0).round() * 12.0).abs();
+                                (1.0 - dev / 1.0).clamp(0.0, 1.0)
+                            } else {
+                                let dev = (fr.input - fr.target as f32).abs();
+                                (1.0 - dev / 0.5).clamp(0.0, 1.0)
+                            };
                             acc_sum += acc as f64;
                             score.sung += 0.004;
                             if acc > 0.6 {
@@ -1093,7 +1187,8 @@ pub fn run() {
 
             let engine = Engine::new();
             let generation = Arc::new(AtomicU32::new(0));
-            spawn_ticker(app.handle().clone(), engine.clone(), generation.clone());
+            let melody = Arc::new(Mutex::new(MelodyState::default()));
+            spawn_ticker(app.handle().clone(), engine.clone(), generation.clone(), melody.clone());
 
             let tools_dir = dirs.tools.clone();
             tauri::async_runtime::spawn(async move {
@@ -1107,6 +1202,7 @@ pub fn run() {
                 dirs,
                 catalog,
                 song: Mutex::new(Song::default()),
+                melody,
                 generation,
                 separator: Arc::new(Mutex::new(None)),
                 worker: Mutex::new(None),
@@ -1124,6 +1220,7 @@ pub fn run() {
             stems_cached,
             song_vocal_removal,
             song_transform,
+            song_melody,
             song_unload,
             transport_play,
             transport_pause,
