@@ -1,21 +1,39 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, type SongMeta } from "../lib/api";
 import { librarySources } from "../lib/library";
 import { openSong } from "../lib/loader";
 import { formatTime } from "../lib/music";
 import { useStore } from "../lib/store";
-import { Mic, Play, Search as SearchIcon } from "./Icons";
+import { Bookmark, Library, ListMusic, Mic, Play, Search as SearchIcon } from "./Icons";
 
-function Card({ m, instant = false }: { m: SongMeta; instant?: boolean }) {
+function Card({ m, instant = false, saved = false }: { m: SongMeta; instant?: boolean; saved?: boolean }) {
+  const enqueue = useStore((s) => s.enqueue);
+  const catalogTrack = useStore((s) => s.catalog.tracks.find((t) => t.songId === m.id || t.id === m.id));
   return (
-    <button className="card" onClick={() => openSong(m)} title={`${m.title} — ${m.artist}`}>
+    <div className="card" onClick={() => openSong(m)} title={`${m.title} — ${m.artist}`} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && openSong(m)}>
       <div className="art">
         {m.artwork && <img src={m.artwork.replace("600x600", "300x300")} alt="" loading="lazy" />}
-        {instant && (
-          <span className="instant" title="Already separated: starts instantly">
-            ⚡ Instant
+        {saved ? (
+          <span className="instant saved" title="Saved permanently in your offline catalog">
+            <Bookmark filled style={{ width: 11, height: 11 }} /> Saved
           </span>
+        ) : (
+          instant && (
+            <span className="instant" title="Already separated: starts instantly">
+              ⚡ Instant
+            </span>
+          )
         )}
+        <button
+          className="card-queue-btn"
+          title="Add to queue"
+          onClick={(e) => {
+            e.stopPropagation();
+            enqueue(m, catalogTrack?.id);
+          }}
+        >
+          <ListMusic />
+        </button>
         <div className="play-badge">
           <Play />
         </div>
@@ -25,7 +43,7 @@ function Card({ m, instant = false }: { m: SongMeta; instant?: boolean }) {
         {m.explicit && <span className="tag">E</span>}
         {m.artist} · {formatTime(m.duration)}
       </div>
-    </button>
+    </div>
   );
 }
 
@@ -35,7 +53,13 @@ export function Search() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const history = useStore((s) => s.history);
+  const catalogTracks = useStore((s) => s.catalog.tracks);
+  const setView = useStore((s) => s.setView);
   const [instant, setInstant] = useState<Set<string>>(new Set());
+  const savedSongIds = useMemo(
+    () => new Set(catalogTracks.filter((t) => t.hasStems).flatMap((t) => [t.songId, t.id])),
+    [catalogTracks],
+  );
   const input = useRef<HTMLInputElement>(null);
   const seq = useRef(0);
 
@@ -114,7 +138,7 @@ export function Search() {
           <div className="section-title">Songs</div>
           <div className="results">
             {results.map((m) => (
-              <Card key={m.id} m={m} instant={instant.has(m.id)} />
+              <Card key={m.id} m={m} instant={instant.has(m.id)} saved={savedSongIds.has(m.id)} />
             ))}
           </div>
         </>
@@ -133,16 +157,28 @@ export function Search() {
       )}
 
       {!compact && (
-        <button className="lab-cta" onClick={() => useStore.setState({ view: "lab" })}>
-          <div className="lab-cta-icon">
-            <Mic />
-          </div>
-          <div>
-            <b>Voice Lab</b>
-            <span>Test your mic, record a take and build your perfect autotune sound before you sing.</span>
-          </div>
-          <span className="lab-cta-go">Open →</span>
-        </button>
+        <div className="home-ctas">
+          <button className="lab-cta" onClick={() => setView("catalog")}>
+            <div className="lab-cta-icon cat">
+              <Library />
+            </div>
+            <div>
+              <b>My Catalog {catalogTracks.length > 0 ? `(${catalogTracks.length})` : ""}</b>
+              <span>Permanent offline songs, FLAC stems, playlists, and local MP3/FLAC imports.</span>
+            </div>
+            <span className="lab-cta-go">Open →</span>
+          </button>
+          <button className="lab-cta" onClick={() => setView("lab")}>
+            <div className="lab-cta-icon">
+              <Mic />
+            </div>
+            <div>
+              <b>Voice Lab</b>
+              <span>Test your mic, record a take and build your perfect autotune sound before you sing.</span>
+            </div>
+            <span className="lab-cta-go">Open →</span>
+          </button>
+        </div>
       )}
 
       {!compact && history.length > 0 && (
@@ -150,7 +186,7 @@ export function Search() {
           <div className="section-title">Sung recently</div>
           <div className="results">
             {history.map((m) => (
-              <Card key={m.id} m={m} instant={instant.has(m.id)} />
+              <Card key={m.id} m={m} instant={instant.has(m.id)} saved={savedSongIds.has(m.id)} />
             ))}
           </div>
         </>

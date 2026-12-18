@@ -1,9 +1,45 @@
-import { api, errorText, onSeparateDone, onSeparateError, onSeparateProgress, type Lyrics, type SeparateProgress, type SongInfo, type SongMeta, type Video } from "./api";
+import {
+  api,
+  errorText,
+  onSeparateDone,
+  onSeparateError,
+  onSeparateProgress,
+  type CatalogTrack,
+  type Lyrics,
+  type SeparateProgress,
+  type SongInfo,
+  type SongMeta,
+  type Video,
+} from "./api";
 import { libraryEntry, saveToLibrary } from "./library";
 import { parseLrc } from "./lrc";
 import { mod12, SCALE_MAJOR, SCALE_MINOR } from "./music";
 import { rankOriginals, type Ranked } from "./sources";
-import { resetPitchTrail, useStore, type SongState } from "./store";
+import { resetPitchTrail, useStore, type LyricsState, type SongState } from "./store";
+
+export function trackToMeta(t: CatalogTrack): SongMeta {
+  return {
+    id: t.songId,
+    title: t.title,
+    artist: t.artist,
+    album: t.album,
+    duration: t.duration,
+    artwork: t.artwork,
+    year: t.year,
+    explicit: t.explicit,
+  };
+}
+
+function buildLyricsState(l: Lyrics | null | undefined): LyricsState {
+  if (!l) return { status: "missing", lines: null, plain: null, instrumental: false };
+  const lines = l.synced ? parseLrc(l.synced) : null;
+  return {
+    status: lines?.length || l.plain || l.instrumental ? "ready" : "missing",
+    lines: lines?.length ? lines : null,
+    plain: l.plain,
+    instrumental: l.instrumental,
+  };
+}
 
 let loadToken = 0;
 const isCurrent = (token: number) => token === loadToken;
@@ -42,8 +78,74 @@ export function startThreshold(p: SeparateProgress, duration: number): number {
   return Math.min(duration, needed);
 }
 
+/** Open a permanently saved catalog track (100% offline when stems exist). */
+export async function openCatalogTrack(track: CatalogTrack, overrideSourcePath?: string) {
+  const token = ++loadToken;
+  resetPitchTrail();
+  await api.pause().catch(() => {});
+  const meta = trackToMeta(track);
+  const lyricsState = track.lyrics
+    ? buildLyricsState(track.lyrics)
+    : { status: "missing" as const, lines: null, plain: null, instrumental: false };
+
+  const initial: SongState = {
+    meta,
+    phase: track.hasStems ? "separating" : track.sourceType === "local" ? "separating" : "downloading",
+    message: track.hasStems ? "Loading saved stems…" : "Preparing track…",
+    progress: 0,
+    info: null,
+    lyrics: lyricsState,
+    rawLyrics: track.lyrics,
+    originals: [],
+    sourceId: track.sourceId,
+    sourcePath: overrideSourcePath ?? null,
+    catalogTrackId: track.id,
+    separation: null,
+    userOffset: track.userOffset ?? 0,
+    keyAuto: true,
+    busy: null,
+  };
+  useStore.setState({ song: initial, view: "stage", ended: false, pos: 0 });
+  st().pushHistory(meta);
+  void api.catalogUpdateTrack({ trackId: track.id, lastPlayed: Date.now() }).catch(() => {});
+
+  // If saved stems exist on disk, load them directly (zero network needed).
+  if (track.hasStems) {
+    await separateIntoStage("", track.sourceId, token, track.id);
+    return;
+  }
+
+  // Local import without stems yet: separate from the copied source file.
+  if (track.sourceType === "local") {
+    const srcPath = overrideSourcePath ?? (await api.catalogTrackSource(track.id).catch(() => null)) ?? "";
+    if (!isCurrent(token)) return;
+    if (!srcPath) {
+      st().patchSong({ phase: "error", message: "The local audio file for this track is missing." });
+      return;
+    }
+    st().patchSong({ sourcePath: srcPath });
+    await separateIntoStage(srcPath, track.sourceId, token, track.id);
+    return;
+  }
+
+  // YouTube catalog entry whose stems haven't been compressed/separated yet.
+  await buildFrom(
+    { id: track.sourceId, title: track.title, channel: track.artist, duration: track.duration, views: null },
+    token,
+    undefined,
+    track.id,
+  );
+}
+
 /** Search for the original → download → AI separation. Lyrics load in parallel. */
 export async function openSong(meta: SongMeta) {
+  // Prefer a permanently saved catalog copy if we have one (instant & offline).
+  const savedCatalog = st().catalog.tracks.find((t) => t.songId === meta.id || t.id === meta.id);
+  if (savedCatalog && savedCatalog.hasStems) {
+    await openCatalogTrack(savedCatalog);
+    return;
+  }
+
   const token = ++loadToken;
   resetPitchTrail();
   await api.pause().catch(() => {});
@@ -54,11 +156,13 @@ export async function openSong(meta: SongMeta) {
     progress: 0,
     info: null,
     lyrics: { status: "loading", lines: null, plain: null, instrumental: false },
+    rawLyrics: null,
     originals: [],
     sourceId: null,
     sourcePath: null,
+    catalogTrackId: savedCatalog?.id ?? null,
     separation: null,
-    userOffset: 0,
+    userOffset: savedCatalog?.userOffset ?? 0,
     keyAuto: true,
     busy: null,
   };
@@ -67,17 +171,11 @@ export async function openSong(meta: SongMeta) {
 
   const saved = libraryEntry(meta.id);
   const showLyrics = (l: Lyrics) => {
-    const lines = l.synced ? parseLrc(l.synced) : null;
-    st().patchSong({
-      lyrics: {
-        status: lines?.length || l.plain || l.instrumental ? "ready" : "missing",
-        lines: lines?.length ? lines : null,
-        plain: l.plain,
-        instrumental: l.instrumental,
-      },
-    });
+    st().patchSong({ lyrics: buildLyricsState(l), rawLyrics: l });
   };
-  if (saved?.lyrics) {
+  if (savedCatalog?.lyrics) {
+    showLyrics(savedCatalog.lyrics);
+  } else if (saved?.lyrics) {
     showLyrics(saved.lyrics);
   } else {
     api
@@ -102,7 +200,7 @@ export async function openSong(meta: SongMeta) {
     };
     const ready = await api.stemsCached([saved.sourceId]).catch(() => [] as string[]);
     if (!isCurrent(token)) return;
-    await buildFrom(source, token, ready.length ? saved.sourcePath : undefined);
+    await buildFrom(source, token, ready.length ? saved.sourcePath : undefined, savedCatalog?.id);
     return;
   }
 
@@ -120,7 +218,39 @@ export async function openSong(meta: SongMeta) {
     st().patchSong({ phase: "error", message: "No recording of this song was found." });
     return;
   }
-  await buildFrom(originals[0].video, token);
+  await buildFrom(originals[0].video, token, undefined, savedCatalog?.id);
+}
+
+async function separateIntoStage(path: string, sourceId: string, token: number, catalogTrackId?: string) {
+  const existingCatalogId =
+    catalogTrackId ?? st().catalog.tracks.find((t) => t.sourceId === sourceId || t.id === sourceId)?.id ?? null;
+  st().patchSong({
+    phase: "separating",
+    message: "Separating the vocals with AI…",
+    sourceId,
+    sourcePath: path || st().song?.sourcePath || null,
+    catalogTrackId: existingCatalogId,
+    separation: { job: token, fraction: 0, ready: 0, speed: 0 },
+  });
+  try {
+    const info = await api.songSeparate(path, sourceId, token);
+    if (!isCurrent(token)) return;
+    const songId = st().song?.meta.id;
+    if (songId && !sourceId.startsWith("local_")) {
+      const originals = st().song?.originals ?? [];
+      saveToLibrary(songId, { sourceId, sourcePath: path, originals: originals.slice(0, 6) });
+    }
+    applySongKey(info);
+    // Cached or catalog songs come back complete; otherwise wait for the head start.
+    st().patchSong(info.separating ? { info } : { info, phase: "ready", separation: null });
+  } catch (e) {
+    if (!isCurrent(token) || errorText(e) === "superseded") return;
+    if (path) {
+      await fallBackToRemover(path, errorText(e), token);
+    } else {
+      st().patchSong({ phase: "error", message: errorText(e) });
+    }
+  }
 }
 
 /**
@@ -128,7 +258,7 @@ export async function openSong(meta: SongMeta) {
  * when the separated stems are already on disk (the backend then never
  * needs the original file).
  */
-async function buildFrom(video: Video, token: number, cachedPath?: string) {
+async function buildFrom(video: Video, token: number, cachedPath?: string, catalogTrackId?: string) {
   let path = cachedPath ?? "";
   if (!cachedPath) {
     st().patchSong({ phase: "downloading", message: "Downloading the original recording…", progress: 0 });
@@ -140,30 +270,7 @@ async function buildFrom(video: Video, token: number, cachedPath?: string) {
     }
     if (!isCurrent(token)) return;
   }
-  st().patchSong({
-    phase: "separating",
-    message: "Separating the vocals with AI…",
-    sourceId: video.id,
-    sourcePath: path,
-    separation: { job: token, fraction: 0, ready: 0, speed: 0 },
-  });
-  try {
-    // The load token doubles as the job id, so events from a song the user
-    // has already left can be recognised and ignored.
-    const info = await api.songSeparate(path, video.id, token);
-    if (!isCurrent(token)) return;
-    const songId = st().song?.meta.id;
-    if (songId) {
-      const originals = st().song?.originals ?? [];
-      saveToLibrary(songId, { sourceId: video.id, sourcePath: path, originals: originals.slice(0, 6) });
-    }
-    applySongKey(info);
-    // Cached songs come back complete; otherwise wait for the head start.
-    st().patchSong(info.separating ? { info } : { info, phase: "ready", separation: null });
-  } catch (e) {
-    if (!isCurrent(token) || errorText(e) === "superseded") return;
-    await fallBackToRemover(path, errorText(e), token);
-  }
+  await separateIntoStage(path, video.id, token, catalogTrackId);
 }
 
 /** When the AI can't run, the basic remover still gives a usable track. */
@@ -244,8 +351,59 @@ export async function transform(semitones: number, tempo: number) {
   }
 }
 
+export async function saveCurrentSongToCatalog(opts?: { favorite?: boolean }): Promise<CatalogTrack | null> {
+  const song = st().song;
+  if (!song?.sourceId) {
+    st().toast("Wait until a recording is loaded before saving.", "error");
+    return null;
+  }
+  try {
+    const track = await api.catalogSaveTrack({
+      songId: song.meta.id,
+      title: song.meta.title,
+      artist: song.meta.artist,
+      album: song.meta.album,
+      duration: song.info?.sourceDuration || song.meta.duration,
+      artwork: song.meta.artwork,
+      year: song.meta.year,
+      explicit: song.meta.explicit,
+      sourceId: song.sourceId,
+      lyrics: song.rawLyrics,
+      key: song.info?.key ?? null,
+      userOffset: song.userOffset,
+      favorite: opts?.favorite ?? false,
+    });
+    st().patchSong({ catalogTrackId: track.id });
+    await st().refreshCatalog();
+    st().toast(
+      track.hasStems
+        ? `Saved "${track.title}" to catalog (FLAC)`
+        : `Saved "${track.title}" — stems will compress to FLAC once separation finishes`,
+      "success",
+    );
+    return track;
+  } catch (e) {
+    st().toast(`Could not save track: ${errorText(e)}`, "error");
+    return null;
+  }
+}
+
+export async function playNextInQueue(): Promise<boolean> {
+  const next = st().popNextQueue();
+  if (!next) return false;
+  if (next.catalogTrackId) {
+    const track = st().catalog.tracks.find((t) => t.id === next.catalogTrackId);
+    if (track) {
+      await openCatalogTrack(track);
+      return true;
+    }
+  }
+  await openSong(next.meta);
+  return true;
+}
+
 export function closeSong() {
   loadToken++;
   void api.songUnload();
-  useStore.setState({ song: null, view: "search", playing: false });
+  useStore.setState((s) => ({ song: null, view: s.lastHomeView, playing: false }));
 }

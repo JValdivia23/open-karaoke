@@ -3,13 +3,13 @@
 
 use super::fx::{Biquad, Shape};
 use realfft::RealFftPlanner;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub fn mono(stereo: &[f32]) -> Vec<f32> {
     stereo.chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5).collect()
 }
 
-#[derive(Clone, Copy, Serialize, Debug)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyEstimate {
     /// Pitch class of the tonic, 0 = C.

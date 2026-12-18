@@ -1,12 +1,31 @@
 import { create } from "zustand";
-import { api, type AudioStatus, type PitchPoint, type Score, type SeparateProgress, type SongInfo, type SongMeta, type Tick, type ToolStatus } from "./api";
+import {
+  api,
+  type AudioStatus,
+  type CatalogData,
+  type CatalogStatus,
+  type Lyrics,
+  type PitchPoint,
+  type Score,
+  type SeparateProgress,
+  type SongInfo,
+  type SongMeta,
+  type Tick,
+  type ToolStatus,
+} from "./api";
 import type { Line } from "./lrc";
 import { DEFAULT_PARAMS, type Params } from "./presets";
 import type { Ranked } from "./sources";
 
-export type View = "boot" | "setup" | "search" | "stage" | "lab";
+export type View = "boot" | "setup" | "search" | "catalog" | "stage" | "lab";
 export type Phase = "searching" | "downloading" | "separating" | "ready" | "error";
 export type Tab = "tune" | "voice" | "mix" | "song";
+
+export interface QueueItem {
+  qid: string;
+  meta: SongMeta;
+  catalogTrackId?: string;
+}
 
 export interface LyricsState {
   status: "loading" | "ready" | "missing";
@@ -22,10 +41,13 @@ export interface SongState {
   progress: number;
   info: SongInfo | null;
   lyrics: LyricsState;
+  rawLyrics: Lyrics | null;
   /** Candidate recordings of the original song, best first. */
   originals: Ranked[];
   sourceId: string | null;
   sourcePath: string | null;
+  /** Set when this song is saved in the permanent local catalog. */
+  catalogTrackId: string | null;
   /** Live AI separation progress; null when not separating. */
   separation: SeparateProgress | null;
   /** Manual lyric nudge, seconds (positive = lyrics later). */
@@ -49,8 +71,10 @@ export interface AudioPrefs {
 }
 
 const PERSIST_KEY = "openkaraoke.params.v1";
-const PREFS_KEY = "openkaraoke.audio.v1";
+const PREFS_KEY = "openkaraoke.audio.v2";
 const HISTORY_KEY = "openkaraoke.history.v1";
+const QUEUE_KEY = "openkaraoke.queue.v1";
+const IS_LINUX = navigator.userAgent.includes("Linux");
 // Per-song values that should not survive a restart.
 const TRANSIENT = new Set(["tune_key", "tune_scale", "drone"]);
 const MY_PRESETS_KEY = "openkaraoke.mypresets.v1";
@@ -80,12 +104,18 @@ function loadList<T>(key: string): T[] {
 
 interface Store {
   view: View;
+  lastHomeView: "search" | "catalog";
   tools: ToolStatus | null;
   audio: AudioStatus | null;
   audioPrefs: AudioPrefs;
   params: Params;
   song: SongState | null;
   history: SongMeta[];
+  catalog: CatalogData;
+  catalogStatus: CatalogStatus | null;
+  queue: QueueItem[];
+  importOpen: boolean;
+  queueOpen: boolean;
   pos: number;
   duration: number;
   playing: boolean;
@@ -105,6 +135,13 @@ interface Store {
   lab: { state: number; pos: number; len: number };
   myPresets: MyPreset[];
 
+  refreshCatalog: () => Promise<void>;
+  enqueue: (meta: SongMeta, catalogTrackId?: string, next?: boolean) => void;
+  enqueueMany: (items: { meta: SongMeta; catalogTrackId?: string }[]) => void;
+  dequeue: (qid: string) => void;
+  moveQueue: (qid: string, dir: -1 | 1) => void;
+  clearQueue: () => void;
+  popNextQueue: () => QueueItem | null;
   savePreset: (name: string, values: Params) => void;
   deletePreset: (name: string) => void;
   setView: (v: View) => void;
@@ -142,16 +179,31 @@ function persist(params: Params) {
   }
 }
 
+function persistQueue(queue: QueueItem[]) {
+  try {
+    localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 let toastId = 0;
+let queueSeq = 0;
 
 export const useStore = create<Store>((set, get) => ({
   view: "boot",
+  lastHomeView: "search",
   tools: null,
   audio: null,
-  audioPrefs: load<AudioPrefs>(PREFS_KEY, { input: null, output: null, buffer: 256 }),
+  audioPrefs: load<AudioPrefs>(PREFS_KEY, { input: null, output: null, buffer: IS_LINUX ? null : 256 }),
   params: load<Params>(PERSIST_KEY, DEFAULT_PARAMS),
   song: null,
   history: loadList<SongMeta>(HISTORY_KEY),
+  catalog: { version: 1, tracks: [], playlists: [] },
+  catalogStatus: null,
+  queue: loadList<QueueItem>(QUEUE_KEY),
+  importOpen: false,
+  queueOpen: false,
   pos: 0,
   duration: 0,
   playing: false,
@@ -169,6 +221,56 @@ export const useStore = create<Store>((set, get) => ({
   lastRecording: null,
   lab: { state: 0, pos: 0, len: 0 },
   myPresets: loadList<MyPreset>(MY_PRESETS_KEY),
+
+  refreshCatalog: async () => {
+    try {
+      const [catalog, catalogStatus] = await Promise.all([api.catalogGet(), api.catalogStatus()]);
+      set({ catalog, catalogStatus });
+    } catch {
+      /* ignore */
+    }
+  },
+  enqueue: (meta, catalogTrackId, next = false) => {
+    const item: QueueItem = { qid: `q_${Date.now()}_${++queueSeq}`, meta, catalogTrackId };
+    const prev = get().queue;
+    const queue = next ? [item, ...prev] : [...prev, item];
+    set({ queue });
+    persistQueue(queue);
+    get().toast(next ? `Playing "${meta.title}" next` : `Added "${meta.title}" to queue`, "success");
+  },
+  enqueueMany: (items) => {
+    if (!items.length) return;
+    const added = items.map((it) => ({ qid: `q_${Date.now()}_${++queueSeq}`, meta: it.meta, catalogTrackId: it.catalogTrackId }));
+    const queue = [...get().queue, ...added];
+    set({ queue });
+    persistQueue(queue);
+    get().toast(`Added ${added.length} song${added.length === 1 ? "" : "s"} to queue`, "success");
+  },
+  dequeue: (qid) => {
+    const queue = get().queue.filter((q) => q.qid !== qid);
+    set({ queue });
+    persistQueue(queue);
+  },
+  moveQueue: (qid, dir) => {
+    const queue = [...get().queue];
+    const i = queue.findIndex((q) => q.qid === qid);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= queue.length) return;
+    [queue[i], queue[j]] = [queue[j], queue[i]];
+    set({ queue });
+    persistQueue(queue);
+  },
+  clearQueue: () => {
+    set({ queue: [] });
+    persistQueue([]);
+  },
+  popNextQueue: () => {
+    const [first, ...rest] = get().queue;
+    if (!first) return null;
+    set({ queue: rest });
+    persistQueue(rest);
+    return first;
+  },
 
   savePreset: (name, values) => {
     const myPresets = [...get().myPresets.filter((p) => p.name !== name), { name, values }];
@@ -188,7 +290,11 @@ export const useStore = create<Store>((set, get) => ({
       /* storage unavailable */
     }
   },
-  setView: (view) => set({ view }),
+  setView: (view) =>
+    set((s) => ({
+      view,
+      lastHomeView: view === "search" || view === "catalog" ? view : s.lastHomeView,
+    })),
   setParam: (name, value) => get().setParams({ [name]: value }),
   setParams: (p) => {
     const params = { ...get().params, ...p };

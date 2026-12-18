@@ -1,9 +1,10 @@
+import { useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { api } from "../lib/api";
-import { closeSong, openSong, startThreshold } from "../lib/loader";
+import { api, errorText } from "../lib/api";
+import { closeSong, openSong, playNextInQueue, saveCurrentSongToCatalog, startThreshold } from "../lib/loader";
 import { keyName } from "../lib/music";
 import { useStore, type Phase } from "../lib/store";
-import { Check, Circle, Play } from "./Icons";
+import { Bookmark, Check, Circle, Heart, Play } from "./Icons";
 import { Lyrics } from "./Lyrics";
 import { MixPanel, SidebarTabs, SongPanel, TunePanel, VoicePanel } from "./Panels";
 import { PitchGraph } from "./PitchGraph";
@@ -109,6 +110,7 @@ function ScoreCard() {
   const score = useStore((s) => s.score);
   const lastRecording = useStore((s) => s.lastRecording);
   const song = useStore((s) => s.song)!;
+  const nextQueued = useStore((s) => s.queue[0] ?? null);
   const sang = score.sung > 5;
   return (
     <div className="overlay">
@@ -131,9 +133,9 @@ function ScoreCard() {
             <span>sung</span>
           </div>
         </div>
-        <div className="row">
+        <div className="row" style={{ flexWrap: "wrap", justifyContent: "center" }}>
           <button className="btn" onClick={closeSong}>
-            New song
+            Done
           </button>
           {lastRecording && (
             <button className="btn" onClick={() => revealItemInDir(lastRecording)}>
@@ -141,7 +143,7 @@ function ScoreCard() {
             </button>
           )}
           <button
-            className="btn primary"
+            className={nextQueued ? "btn" : "btn primary"}
             onClick={() => {
               useStore.setState({ ended: false });
               void api.seek(0).then(() => api.play());
@@ -149,6 +151,11 @@ function ScoreCard() {
           >
             Sing {song.meta.title.length > 18 ? "it" : `"${song.meta.title}"`} again
           </button>
+          {nextQueued && (
+            <button className="btn primary" onClick={() => void playNextInQueue()}>
+              <Play /> Up next: {nextQueued.meta.title.length > 20 ? `${nextQueued.meta.title.slice(0, 20)}…` : nextQueued.meta.title}
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -167,10 +174,52 @@ export function Stage() {
   const tuneKey = useStore((s) => s.params.tune_key);
   const tuneScale = useStore((s) => s.params.tune_scale);
   const buffering = useStore((s) => s.buffering);
+  const catalogTracks = useStore((s) => s.catalog.tracks);
+  const refreshCatalog = useStore((s) => s.refreshCatalog);
+  const toast = useStore((s) => s.toast);
+  const [saving, setSaving] = useState(false);
   if (!song) return null;
 
+  const catalogTrack =
+    catalogTracks.find((t) => t.id === song.catalogTrackId || (song.sourceId && t.sourceId === song.sourceId)) ?? null;
   const loading = song.phase !== "ready";
   const fresh = song.phase === "ready" && !playing && pos < 0.25 && !ended;
+
+  const toggleSave = async () => {
+    if (saving || !song.sourceId) return;
+    setSaving(true);
+    try {
+      if (catalogTrack) {
+        await api.catalogRemoveTrack(catalogTrack.id);
+        useStore.getState().patchSong({ catalogTrackId: null });
+        await refreshCatalog();
+        toast(`Removed "${song.meta.title}" from catalog`, "info");
+      } else {
+        await saveCurrentSongToCatalog();
+      }
+    } catch (e) {
+      toast(errorText(e), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleFavorite = async () => {
+    if (saving || !song.sourceId) return;
+    setSaving(true);
+    try {
+      if (catalogTrack) {
+        await api.catalogToggleFavorite(catalogTrack.id);
+        await refreshCatalog();
+      } else {
+        await saveCurrentSongToCatalog({ favorite: true });
+      }
+    } catch (e) {
+      toast(errorText(e), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <div className={`stage ${sidebar ? "" : "no-sidebar"}`}>
@@ -183,6 +232,27 @@ export function Stage() {
             <div className="a">{song.meta.artist}</div>
           </div>
           <div className="chips">
+            {song.sourceId && !song.info?.vocalRemoved && (
+              <>
+                <button
+                  className={`chip action ${catalogTrack ? "saved" : ""}`}
+                  disabled={saving}
+                  onClick={() => void toggleSave()}
+                  title={catalogTrack ? "Saved permanently as lossless FLAC (click to remove)" : "Save permanently to your offline catalog (FLAC)"}
+                >
+                  <Bookmark filled={!!catalogTrack} style={{ width: 13, height: 13 }} />
+                  <b>{saving ? "Saving…" : catalogTrack ? "Saved" : "Save"}</b>
+                </button>
+                <button
+                  className={`chip action ${catalogTrack?.favorite ? "fav" : ""}`}
+                  disabled={saving}
+                  onClick={() => void toggleFavorite()}
+                  title={catalogTrack?.favorite ? "Remove favorite" : "Save & favorite"}
+                >
+                  <Heart filled={!!catalogTrack?.favorite} style={{ width: 13, height: 13 }} />
+                </button>
+              </>
+            )}
             {recording && (
               <span className="chip">
                 <span className="dot live" />

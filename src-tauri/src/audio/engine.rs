@@ -446,7 +446,12 @@ impl Engine {
         let out_default = out_dev.default_output_config().map_err(|e| format!("Output device: {e}"))?;
         let sr = out_default.sample_rate();
         let out_channels = out_default.channels() as usize;
-        let buffer = choice.buffer.or(Some(256)).and_then(|b| match out_default.buffer_size() {
+        // On Linux (PipeWire/ALSA), forcing a small fixed period (like 256)
+        // creates a 512-frame ALSA ring buffer that underruns every cycle when
+        // PipeWire runs at its default 1024-frame quantum. Leaving `None` uses
+        // `BufferSize::Default` so PipeWire/ALSA negotiates a clean buffer.
+        let requested_buf = if cfg!(target_os = "linux") { choice.buffer } else { choice.buffer.or(Some(256)) };
+        let buffer = requested_buf.and_then(|b| match out_default.buffer_size() {
             cpal::SupportedBufferSize::Range { min, max } if b >= *min && b <= *max => Some(b),
             _ => None,
         });
@@ -481,7 +486,14 @@ impl Engine {
         };
         let shared = self.shared.clone();
         let err = move |e: cpal::Error| {
-            *shared.stream_error.lock().unwrap() = Some(e.to_string());
+            // Transient xruns are recovered automatically by cpal; don't block
+            // the audio thread or spam the UI with fatal error toasts.
+            if e.kind() == cpal::ErrorKind::Xrun {
+                return;
+            }
+            if let Ok(mut slot) = shared.stream_error.try_lock() {
+                *slot = Some(e.to_string());
+            }
         };
         let out_stream = match out_default.sample_format() {
             SampleFormat::F32 => build_output::<f32>(&out_dev, out_cfg, output, err),
@@ -570,7 +582,12 @@ impl Engine {
         };
         let shared = self.shared.clone();
         let err = move |e: cpal::Error| {
-            *shared.stream_error.lock().unwrap() = Some(format!("Microphone: {e}"));
+            if e.kind() == cpal::ErrorKind::Xrun {
+                return;
+            }
+            if let Ok(mut slot) = shared.stream_error.try_lock() {
+                *slot = Some(format!("Microphone: {e}"));
+            }
         };
         let stream = match supported.sample_format() {
             SampleFormat::F32 => build_input::<f32>(dev, cfg, state, err),

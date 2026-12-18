@@ -1,14 +1,19 @@
 import { useEffect, useState } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, errorText, type DeviceList } from "../lib/api";
 import { syncAllParams, useStore } from "../lib/store";
 import { Select } from "./Controls";
+import { Folder } from "./Icons";
 
 const BUFFERS = [
+  { label: "Auto (system default — best for PipeWire)", value: 0 },
   { label: "64 samples (lowest latency)", value: 64 },
   { label: "128 samples", value: 128 },
-  { label: "256 samples (recommended)", value: 256 },
+  { label: "256 samples", value: 256 },
   { label: "512 samples", value: 512 },
-  { label: "1024 samples (safest)", value: 1024 },
+  { label: "1024 samples", value: 1024 },
+  { label: "2048 samples (safest)", value: 2048 },
 ];
 
 export async function openAudio() {
@@ -29,15 +34,48 @@ export function Settings() {
   const open = useStore((s) => s.settingsOpen);
   const prefs = useStore((s) => s.audioPrefs);
   const audio = useStore((s) => s.audio);
+  const catalogStatus = useStore((s) => s.catalogStatus);
+  const refreshCatalog = useStore((s) => s.refreshCatalog);
+  const toast = useStore((s) => s.toast);
   const set = useStore((s) => s.set);
   const [devices, setDevices] = useState<DeviceList | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (open) api.audioDevices().then(setDevices).catch(() => setDevices(null));
-  }, [open]);
+    if (open) {
+      api.audioDevices().then(setDevices).catch(() => setDevices(null));
+      void refreshCatalog();
+    }
+  }, [open, refreshCatalog]);
 
   if (!open) return null;
+
+  const chooseCatalogDir = async () => {
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "Choose local catalog folder",
+        defaultPath: catalogStatus?.dir,
+      });
+      if (!picked || typeof picked !== "string") return;
+      await api.catalogSetDir(picked);
+      await refreshCatalog();
+      toast("Updated local catalog folder", "success");
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+
+  const resetCatalogDir = async () => {
+    try {
+      await api.catalogSetDir(null);
+      await refreshCatalog();
+      toast("Reset catalog folder to default", "info");
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
 
   const apply = async (p: Partial<typeof prefs>) => {
     set({ audioPrefs: { ...prefs, ...p } });
@@ -64,8 +102,8 @@ export function Settings() {
         <Select value={prefs.output ?? ""} options={opt(devices?.outputs, devices?.defaultOutput)} onChange={(v) => apply({ output: v || null })} />
 
         <label>Buffer size</label>
-        <Select value={prefs.buffer ?? 256} options={BUFFERS} onChange={(v) => apply({ buffer: v })} />
-        <p className="help">Smaller buffers reduce the delay between singing and hearing yourself. Raise it if you hear crackles.</p>
+        <Select value={prefs.buffer ?? 0} options={BUFFERS} onChange={(v) => apply({ buffer: v || null })} />
+        <p className="help">Auto lets PipeWire/ALSA pick a glitch-free buffer size. Lower fixed sizes reduce voice delay if your hardware supports them.</p>
 
         {audio && (
           <div className="status-box">
@@ -79,6 +117,37 @@ export function Settings() {
             <b>≈ {Math.round(audio.latencyMs)} ms</b>
           </div>
         )}
+
+        <h3 style={{ marginTop: 22, fontSize: 16 }}>Local catalog</h3>
+        <div className="sub" style={{ marginBottom: 10 }}>
+          Saved tracks, lossless FLAC stems, lyrics, and playlists are stored here and never auto-pruned.
+        </div>
+        {catalogStatus && (
+          <div className="status-box" style={{ gridTemplateColumns: "auto 1fr" }}>
+            <span>Folder</span>
+            <b style={{ wordBreak: "break-all" }}>{catalogStatus.dir}</b>
+            <span>Saved</span>
+            <b>
+              {catalogStatus.trackCount} {catalogStatus.trackCount === 1 ? "track" : "tracks"} ·{" "}
+              {(catalogStatus.totalBytes / (1024 * 1024)).toFixed(1)} MB
+            </b>
+          </div>
+        )}
+        <div className="row" style={{ marginTop: 10, flexWrap: "wrap" }}>
+          <button className="btn small" onClick={() => void chooseCatalogDir()}>
+            <Folder /> Change folder…
+          </button>
+          {catalogStatus && (
+            <button className="btn small" onClick={() => revealItemInDir(catalogStatus.dir).catch((e) => toast(errorText(e), "error"))}>
+              Open folder
+            </button>
+          )}
+          {catalogStatus && catalogStatus.dir !== catalogStatus.defaultDir && (
+            <button className="btn small" onClick={() => void resetCatalogDir()}>
+              Reset to default
+            </button>
+          )}
+        </div>
 
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 20 }}>
           <button className="btn" disabled={busy} onClick={() => apply({})}>

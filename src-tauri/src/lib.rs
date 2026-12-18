@@ -1,13 +1,16 @@
 pub mod audio;
+pub mod catalog;
 mod meta;
 mod tools;
 mod youtube;
 
 use audio::analysis::{self, KeyEstimate};
+use audio::decode::ProbedAudio;
 use audio::engine::{self, AudioStatus, Buf, DeviceChoice, DeviceList, Engine, Track};
 use audio::separate::{Growing, GrowingWriter, Separator, MODEL, MODEL_RATE};
+use catalog::{CatalogData, CatalogStatus, CatalogStore, CatalogTrack, Playlist};
 use ringbuf::traits::Consumer;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -46,6 +49,7 @@ struct Song {
 struct AppState {
     engine: Arc<Engine>,
     dirs: Dirs,
+    catalog: Arc<Mutex<CatalogStore>>,
     song: Mutex<Song>,
     /// Bumped whenever the loaded audio changes; stale background work is dropped.
     generation: Arc<AtomicU32>,
@@ -228,10 +232,14 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
     let (inst_wav, vox_wav) = stem_paths(&state.dirs.stems, &id)?;
     let fresh = |s: &AppState| s.generation.load(Relaxed) == gen;
 
-    if inst_wav.is_file() && vox_wav.is_file() {
+    // Prefer permanent catalog stems (lossless FLAC) over the auto-pruned cache.
+    let catalog_stems = state.catalog.lock().unwrap().find_stems_for_source(&id);
+    let existing_stems = catalog_stems.or_else(|| (inst_wav.is_file() && vox_wav.is_file()).then_some((inst_wav.clone(), vox_wav.clone())));
+
+    if let Some((inst_file, vox_file)) = existing_stems {
         let (inst, vox, key) = blocking(move || -> Res<_> {
-            let inst = audio::decode::decode_file(&inst_wav, sr)?;
-            let vox = audio::decode::decode_file(&vox_wav, sr)?;
+            let inst = audio::decode::decode_file(&inst_file, sr)?;
+            let vox = audio::decode::decode_file(&vox_file, sr)?;
             let full: Vec<f32> = inst.iter().zip(&vox).map(|(a, b)| a + b).collect();
             let key = analysis::detect_key(&analysis::mono(&full), sr);
             Ok((inst, vox, key))
@@ -241,7 +249,7 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
             return Err("superseded".into());
         }
         *state.song.lock().unwrap() = Song {
-            source: Some(path.into()),
+            source: (!path.is_empty()).then(|| path.into()),
             source_id: Some(id),
             job,
             inst: Some(Arc::new(inst)),
@@ -259,8 +267,14 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
     if !audio::separate::AVAILABLE {
         return Err(audio::separate::UNAVAILABLE.into());
     }
+    let resolved_path = if !path.is_empty() {
+        PathBuf::from(&path)
+    } else {
+        let cat_dir = state.catalog.lock().unwrap().dir.clone();
+        catalog::find_source(&cat_dir, &id).ok_or_else(|| "Source audio file not found".to_string())?
+    };
     let model = tools::ensure_model(&app, &state.dirs.tools).await?;
-    let p = PathBuf::from(&path);
+    let p = resolved_path.clone();
     let (mix, key) = blocking(move || -> Res<_> {
         let mix = audio::decode::decode_file(&p, MODEL_RATE)?;
         let key = analysis::detect_key(&analysis::mono(&mix), MODEL_RATE);
@@ -277,8 +291,8 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
     let info_now = {
         let mut s = state.song.lock().unwrap();
         *s = Song {
-            source: Some(path.into()),
-            source_id: Some(id),
+            source: Some(resolved_path),
+            source_id: Some(id.clone()),
             job,
             key: Some(key),
             semitones: 0.0,
@@ -295,6 +309,8 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
     let work = SeparationJob {
         app: app.clone(),
         job,
+        source_id: id,
+        key,
         separator: state.separator.clone(),
         model,
         mix,
@@ -318,6 +334,8 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
 struct SeparationJob {
     app: AppHandle,
     job: u32,
+    source_id: String,
+    key: KeyEstimate,
     separator: Arc<Mutex<Option<Separator>>>,
     model: PathBuf,
     /// Interleaved stereo at [`MODEL_RATE`].
@@ -366,7 +384,7 @@ impl SeparationJob {
     }
 
     fn separate(self) -> Res<()> {
-        let Self { app, job, separator, model, mix, sr, gen, mut inst_w, mut vox_w, inst_wav, vox_wav, .. } = self;
+        let Self { app, job, source_id, key, separator, model, mix, sr, gen, mut inst_w, mut vox_w, inst_wav, vox_wav, .. } = self;
         let state = app.state::<AppState>();
         let cached = separator.lock().unwrap().take();
         let mut sep = match cached {
@@ -379,9 +397,24 @@ impl SeparationJob {
         let (inst_all, vox_all) = result?;
         inst_w.finish();
         vox_w.finish();
-        // A failed cache write only costs time next play.
-        let _ = audio::decode::write_wav(&inst_wav, &inst_all, MODEL_RATE)
-            .and_then(|_| audio::decode::write_wav(&vox_wav, &vox_all, MODEL_RATE));
+
+        // If this track belongs to the permanent catalog, write lossless FLAC
+        // stems directly into the catalog folder; otherwise write to the cache.
+        let catalog_target = {
+            let cat = state.catalog.lock().unwrap();
+            cat.find_track_id_for_source(&source_id).map(|tid| (cat.dir.clone(), tid))
+        };
+        if let Some((cat_dir, track_id)) = catalog_target {
+            if let Ok((_, _, bytes)) = catalog::write_flac_stems(&cat_dir, &track_id, &inst_all, &vox_all, MODEL_RATE) {
+                let dur = (inst_all.len() / 2) as f64 / MODEL_RATE as f64;
+                let _ = state.catalog.lock().unwrap().mark_stems_ready(&track_id, Some(key), Some(dur), bytes, "flac");
+                let _ = app.emit("catalog://updated", ());
+            }
+        } else {
+            // A failed cache write only costs time next play.
+            let _ = audio::decode::write_wav(&inst_wav, &inst_all, MODEL_RATE)
+                .and_then(|_| audio::decode::write_wav(&vox_wav, &vox_all, MODEL_RATE));
+        }
         Ok(())
     }
 
@@ -436,12 +469,16 @@ impl SeparationJob {
     }
 }
 
-/// Which of these sources already have separated stems on disk (their
-/// songs start instantly).
+/// Which of these sources already have separated stems on disk (either in the
+/// permanent catalog or the cache, so their songs start instantly).
 #[tauri::command]
 fn stems_cached(state: State<'_, AppState>, ids: Vec<String>) -> Vec<String> {
+    let cat = state.catalog.lock().unwrap();
     ids.into_iter()
-        .filter(|id| stem_paths(&state.dirs.stems, id).map(|(i, v)| i.is_file() && v.is_file()).unwrap_or(false))
+        .filter(|id| {
+            cat.find_stems_for_source(id).is_some()
+                || stem_paths(&state.dirs.stems, id).map(|(i, v)| i.is_file() && v.is_file()).unwrap_or(false)
+        })
         .collect()
 }
 
@@ -660,6 +697,267 @@ fn recordings_dir(state: State<'_, AppState>) -> Res<String> {
     Ok(state.dirs.recordings.to_string_lossy().into_owned())
 }
 
+// --------------------------------------------------------------- catalog --
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveTrackReq {
+    song_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+    artwork: Option<String>,
+    year: Option<String>,
+    explicit: bool,
+    source_id: String,
+    lyrics: Option<meta::Lyrics>,
+    key: Option<KeyEstimate>,
+    #[serde(default)]
+    user_offset: f64,
+    #[serde(default)]
+    favorite: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTrackReq {
+    track_id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    lyrics: Option<meta::Lyrics>,
+    user_offset: Option<f64>,
+    last_played: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportLocalReq {
+    audio_path: String,
+    title: String,
+    artist: String,
+    album: String,
+    year: Option<String>,
+    duration: f64,
+    lyrics_path: Option<String>,
+    lyrics: Option<meta::Lyrics>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedTrack {
+    track: CatalogTrack,
+    source_path: String,
+}
+
+#[tauri::command]
+fn catalog_get(state: State<'_, AppState>) -> CatalogData {
+    state.catalog.lock().unwrap().data.clone()
+}
+
+#[tauri::command]
+fn catalog_status(state: State<'_, AppState>) -> CatalogStatus {
+    state.catalog.lock().unwrap().status()
+}
+
+#[tauri::command]
+fn catalog_set_dir(app: AppHandle, state: State<'_, AppState>, dir: Option<String>) -> Res<CatalogStatus> {
+    let target = dir.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let status = state.catalog.lock().unwrap().set_dir(target)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(status)
+}
+
+/// Permanently save a YouTube-sourced track into the local catalog,
+/// compressing its separated stems to lossless FLAC when available.
+#[tauri::command]
+async fn catalog_save_track(app: AppHandle, state: State<'_, AppState>, req: SaveTrackReq) -> Res<CatalogTrack> {
+    let track_id = catalog::youtube_track_id(&req.source_id)?;
+    let cat_dir = state.catalog.lock().unwrap().dir.clone();
+
+    // Check if stems are already in the permanent catalog; if not, compress from
+    // cached stems (or currently-loaded song memory) into lossless FLAC.
+    let need_stems = catalog::find_stems(&cat_dir, &track_id).is_none();
+    if need_stems {
+        let (cache_inst, cache_vox) = stem_paths(&state.dirs.stems, &req.source_id)?;
+        if cache_inst.is_file() && cache_vox.is_file() {
+            let dir = cat_dir.clone();
+            let tid = track_id.clone();
+            blocking(move || -> Res<()> {
+                let inst = audio::decode::decode_file(&cache_inst, MODEL_RATE)?;
+                let vox = audio::decode::decode_file(&cache_vox, MODEL_RATE)?;
+                catalog::write_flac_stems(&dir, &tid, &inst, &vox, MODEL_RATE)?;
+                Ok(())
+            })
+            .await??;
+        } else {
+            // Fall back to currently loaded in-memory stems if this song is on stage and finished separating.
+            let mem = {
+                let s = state.song.lock().unwrap();
+                if s.source_id.as_deref() == Some(req.source_id.as_str()) && s.separating.is_none() && !s.vocal_removed {
+                    match (&s.inst, &s.guide) {
+                        (Some(i), Some(g)) => Some((i.clone(), g.clone(), s.sr)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((inst, vox, sr)) = mem {
+                let dir = cat_dir.clone();
+                let tid = track_id.clone();
+                blocking(move || -> Res<()> {
+                    catalog::write_flac_stems(&dir, &tid, &inst, &vox, sr)?;
+                    Ok(())
+                })
+                .await??;
+            }
+        }
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let track = CatalogTrack {
+        id: track_id,
+        song_id: req.song_id,
+        title: req.title,
+        artist: req.artist,
+        album: req.album,
+        duration: req.duration,
+        artwork: req.artwork,
+        year: req.year,
+        explicit: req.explicit,
+        source_type: "youtube".into(),
+        source_id: req.source_id,
+        lyrics: req.lyrics,
+        key: req.key,
+        user_offset: req.user_offset,
+        favorite: req.favorite,
+        saved_at: now,
+        last_played: Some(now),
+        stem_format: "flac".into(),
+        stem_bytes: 0,
+        has_stems: false,
+    };
+    let saved = state.catalog.lock().unwrap().upsert_track(track)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(saved)
+}
+
+#[tauri::command]
+fn catalog_remove_track(app: AppHandle, state: State<'_, AppState>, track_id: String) -> Res<()> {
+    state.catalog.lock().unwrap().remove_track(&track_id)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn catalog_toggle_favorite(app: AppHandle, state: State<'_, AppState>, track_id: String) -> Res<CatalogTrack> {
+    let t = state.catalog.lock().unwrap().toggle_favorite(&track_id)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(t)
+}
+
+#[tauri::command]
+fn catalog_update_track(app: AppHandle, state: State<'_, AppState>, req: UpdateTrackReq) -> Res<CatalogTrack> {
+    let t = state.catalog.lock().unwrap().update_track(
+        &req.track_id,
+        req.title,
+        req.artist,
+        req.album,
+        req.lyrics,
+        req.user_offset,
+        req.last_played,
+    )?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(t)
+}
+
+#[tauri::command]
+fn catalog_track_source(state: State<'_, AppState>, track_id: String) -> Res<Option<String>> {
+    let dir = state.catalog.lock().unwrap().dir.clone();
+    Ok(catalog::find_source(&dir, &track_id).map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+async fn catalog_probe_audio(path: String) -> Res<ProbedAudio> {
+    blocking(move || audio::decode::probe_audio(Path::new(&path))).await?
+}
+
+#[tauri::command]
+async fn catalog_import_local(app: AppHandle, state: State<'_, AppState>, req: ImportLocalReq) -> Res<ImportedTrack> {
+    let lyrics = if let Some(lp) = req.lyrics_path.filter(|s| !s.trim().is_empty()) {
+        Some(catalog::parse_lyrics_file(Path::new(&lp))?)
+    } else {
+        req.lyrics
+    };
+    let cat = state.catalog.clone();
+    let (track, dest) = blocking(move || {
+        cat.lock().unwrap().import_local(
+            Path::new(&req.audio_path),
+            req.title,
+            req.artist,
+            req.album,
+            req.year,
+            req.duration,
+            lyrics,
+        )
+    })
+    .await??;
+    let _ = app.emit("catalog://updated", ());
+    Ok(ImportedTrack { track, source_path: dest.to_string_lossy().into_owned() })
+}
+
+#[tauri::command]
+fn catalog_parse_lyrics_file(path: String) -> Res<meta::Lyrics> {
+    catalog::parse_lyrics_file(Path::new(&path))
+}
+
+#[tauri::command]
+fn catalog_create_playlist(app: AppHandle, state: State<'_, AppState>, name: String) -> Res<Playlist> {
+    let pl = state.catalog.lock().unwrap().create_playlist(&name)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(pl)
+}
+
+#[tauri::command]
+fn catalog_rename_playlist(app: AppHandle, state: State<'_, AppState>, playlist_id: String, name: String) -> Res<Playlist> {
+    let pl = state.catalog.lock().unwrap().rename_playlist(&playlist_id, &name)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(pl)
+}
+
+#[tauri::command]
+fn catalog_delete_playlist(app: AppHandle, state: State<'_, AppState>, playlist_id: String) -> Res<()> {
+    state.catalog.lock().unwrap().delete_playlist(&playlist_id)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn catalog_playlist_add_track(app: AppHandle, state: State<'_, AppState>, playlist_id: String, track_id: String) -> Res<Playlist> {
+    let pl = state.catalog.lock().unwrap().playlist_add_track(&playlist_id, &track_id)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(pl)
+}
+
+#[tauri::command]
+fn catalog_playlist_remove_track(app: AppHandle, state: State<'_, AppState>, playlist_id: String, track_id: String) -> Res<Playlist> {
+    let pl = state.catalog.lock().unwrap().playlist_remove_track(&playlist_id, &track_id)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(pl)
+}
+
+#[tauri::command]
+fn catalog_playlist_reorder(app: AppHandle, state: State<'_, AppState>, playlist_id: String, track_ids: Vec<String>) -> Res<Playlist> {
+    let pl = state.catalog.lock().unwrap().playlist_reorder(&playlist_id, track_ids)?;
+    let _ = app.emit("catalog://updated", ());
+    Ok(pl)
+}
+
 // ------------------------------------------------------------------ tick --
 
 #[derive(Serialize, Clone)]
@@ -776,6 +1074,7 @@ fn spawn_ticker(app: AppHandle, engine: Arc<Engine>, generation: Arc<AtomicU32>)
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let paths = app.path();
             let data = paths.app_data_dir()?;
@@ -785,6 +1084,8 @@ pub fn run() {
                 .audio_dir()
                 .map(|d| d.join("Open Karaoke"))
                 .unwrap_or_else(|_| data.join("recordings"));
+            let default_catalog = recordings.join("Catalog");
+            let catalog = Arc::new(Mutex::new(CatalogStore::open(data.join("config.json"), default_catalog)));
             let dirs = Dirs { tools: data.join("bin"), cache: cache.clone(), stems: stems.clone(), recordings };
             std::fs::create_dir_all(&dirs.tools)?;
             std::fs::create_dir_all(&dirs.cache)?;
@@ -804,6 +1105,7 @@ pub fn run() {
             app.manage(AppState {
                 engine,
                 dirs,
+                catalog,
                 song: Mutex::new(Song::default()),
                 generation,
                 separator: Arc::new(Mutex::new(None)),
@@ -839,6 +1141,23 @@ pub fn run() {
             lab_bypass,
             lab_export,
             recordings_dir,
+            catalog_get,
+            catalog_status,
+            catalog_set_dir,
+            catalog_save_track,
+            catalog_remove_track,
+            catalog_toggle_favorite,
+            catalog_update_track,
+            catalog_track_source,
+            catalog_probe_audio,
+            catalog_import_local,
+            catalog_parse_lyrics_file,
+            catalog_create_playlist,
+            catalog_rename_playlist,
+            catalog_delete_playlist,
+            catalog_playlist_add_track,
+            catalog_playlist_remove_track,
+            catalog_playlist_reorder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Open Karaoke");

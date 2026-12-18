@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { switchSource, switchToVocalRemover, transform } from "../lib/loader";
+import { open } from "@tauri-apps/plugin-dialog";
+import { api, errorText } from "../lib/api";
+import { saveCurrentSongToCatalog, switchSource, switchToVocalRemover, transform } from "../lib/loader";
+import { parseLrc } from "../lib/lrc";
 import { formatTime, HARMONIES, keyName, NOTE_NAMES, SCALES } from "../lib/music";
 import { FX_PRESETS, SOUND_KEYS, TUNE_PRESETS, type Preset } from "../lib/presets";
 import { useStore, type Tab } from "../lib/store";
 import { db, Group, ms, ParamSlider, ParamToggle, pct, Segmented, Select, semis, Slider, Toggle } from "./Controls";
+import { Bookmark, FileText, Heart } from "./Icons";
 
 function matches(values: Record<string, number>, params: Record<string, number>) {
   return Object.entries(values).every(([k, v]) => Math.abs((params[k] ?? 0) - v) < 1e-3);
@@ -247,9 +251,13 @@ export function MixPanel() {
 export function SongPanel() {
   const song = useStore((s) => s.song);
   const patchSong = useStore((s) => s.patchSong);
+  const catalog = useStore((s) => s.catalog);
+  const refreshCatalog = useStore((s) => s.refreshCatalog);
+  const toast = useStore((s) => s.toast);
   const info = song?.info;
   const [semi, setSemi] = useState(0);
   const [tempo, setTempo] = useState(1);
+  const [saving, setSaving] = useState(false);
   const timer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -259,6 +267,8 @@ export function SongPanel() {
 
   if (!song) return null;
 
+  const catalogTrack =
+    catalog.tracks.find((t) => t.id === song.catalogTrackId || (song.sourceId && t.sourceId === song.sourceId)) ?? null;
   const separating = !!info?.separating;
   const commit = (s: number, t: number) => {
     setSemi(s);
@@ -267,11 +277,148 @@ export function SongPanel() {
     timer.current = window.setTimeout(() => transform(s, t), 450);
   };
 
-  const nudge = (d: number) => patchSong({ userOffset: Math.round((song.userOffset + d) * 100) / 100 });
+  const nudge = (d: number) => {
+    const nextOffset = Math.round((song.userOffset + d) * 100) / 100;
+    patchSong({ userOffset: nextOffset });
+    if (catalogTrack) {
+      void api.catalogUpdateTrack({ trackId: catalogTrack.id, userOffset: nextOffset }).catch(() => {});
+    }
+  };
   const busyLoading = song.phase === "searching" || song.phase === "downloading";
+
+  const attachLyrics = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        title: "Select a lyrics file (.lrc or .txt)",
+        filters: [{ name: "Lyrics", extensions: ["lrc", "txt"] }],
+      });
+      if (!picked || typeof picked !== "string") return;
+      const lyrics = await api.catalogParseLyricsFile(picked);
+      const lines = lyrics.synced ? parseLrc(lyrics.synced) : null;
+      patchSong({
+        rawLyrics: lyrics,
+        lyrics: {
+          status: lines?.length || lyrics.plain || lyrics.instrumental ? "ready" : "missing",
+          lines: lines?.length ? lines : null,
+          plain: lyrics.plain,
+          instrumental: lyrics.instrumental,
+        },
+      });
+      if (catalogTrack) {
+        await api.catalogUpdateTrack({ trackId: catalogTrack.id, lyrics });
+        await refreshCatalog();
+      }
+      toast("Lyrics loaded", "success");
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+
+  const togglePlaylist = async (playlistId: string) => {
+    let tid = catalogTrack?.id;
+    if (!tid) {
+      setSaving(true);
+      const saved = await saveCurrentSongToCatalog();
+      setSaving(false);
+      if (!saved) return;
+      tid = saved.id;
+    }
+    const pl = catalog.playlists.find((p) => p.id === playlistId);
+    if (!pl) return;
+    try {
+      if (pl.trackIds.includes(tid)) {
+        await api.catalogPlaylistRemoveTrack(pl.id, tid);
+      } else {
+        await api.catalogPlaylistAddTrack(pl.id, tid);
+      }
+      await refreshCatalog();
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
 
   return (
     <div className="panel">
+      {song.sourceId && !info?.vocalRemoved && (
+        <Group
+          title="Local catalog"
+          extra={catalogTrack && <span className="badge">{catalogTrack.hasStems ? "Saved · FLAC" : "Saving on finish"}</span>}
+        >
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              className={`btn small ${catalogTrack ? "" : "primary"}`}
+              style={{ flex: 1 }}
+              disabled={saving}
+              onClick={async () => {
+                setSaving(true);
+                try {
+                  if (catalogTrack) {
+                    await api.catalogRemoveTrack(catalogTrack.id);
+                    patchSong({ catalogTrackId: null });
+                    await refreshCatalog();
+                    toast(`Removed "${song.meta.title}" from catalog`, "info");
+                  } else {
+                    await saveCurrentSongToCatalog();
+                  }
+                } catch (e) {
+                  toast(errorText(e), "error");
+                } finally {
+                  setSaving(false);
+                }
+              }}
+            >
+              <Bookmark filled={!!catalogTrack} />
+              {saving ? "Saving…" : catalogTrack ? "Remove from catalog" : "Save to catalog"}
+            </button>
+            <button
+              className={`btn small ${catalogTrack?.favorite ? "primary" : ""}`}
+              disabled={saving}
+              title="Favorite"
+              onClick={async () => {
+                setSaving(true);
+                try {
+                  if (catalogTrack) {
+                    await api.catalogToggleFavorite(catalogTrack.id);
+                    await refreshCatalog();
+                  } else {
+                    await saveCurrentSongToCatalog({ favorite: true });
+                  }
+                } catch (e) {
+                  toast(errorText(e), "error");
+                } finally {
+                  setSaving(false);
+                }
+              }}
+            >
+              <Heart filled={!!catalogTrack?.favorite} />
+            </button>
+          </div>
+
+          {catalog.playlists.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <div className="help" style={{ margin: "0 0 6px" }}>
+                Playlists
+              </div>
+              <div className="presets">
+                {catalog.playlists.map((pl) => {
+                  const on = !!catalogTrack && pl.trackIds.includes(catalogTrack.id);
+                  return (
+                    <button key={pl.id} className={`preset ${on ? "on" : ""}`} onClick={() => void togglePlaylist(pl.id)}>
+                      {on ? "✓ " : "+ "}
+                      {pl.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <button className="btn small" style={{ width: "100%", marginTop: 10 }} onClick={() => void attachLyrics()}>
+            <FileText /> Load .lrc / .txt lyrics…
+          </button>
+        </Group>
+      )}
       <Group
         title="Key of the music"
         extra={song.busy ? <span className="badge muted">{song.busy}</span> : separating && <span className="badge muted">After separation</span>}

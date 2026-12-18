@@ -1,14 +1,121 @@
 //! Decode an audio file to interleaved stereo f32 at a target sample rate.
 
+use flacenc::bitsink::ByteSink;
+use flacenc::component::BitRepr;
+use flacenc::config::Encoder as FlacConfig;
+use flacenc::error::Verify;
+use flacenc::source::MemSource;
 use rubato::{FftFixedIn, Resampler};
+use serde::Serialize;
 use std::path::Path;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbedAudio {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub year: Option<String>,
+    pub duration: f64,
+    pub sidecar_lrc: Option<String>,
+}
+
+/// Read basic tags and duration from an audio file without decoding the full stream.
+pub fn probe_audio(path: &Path) -> Result<ProbedAudio, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| format!("Unsupported audio format: {e}"))?;
+
+    let mut title = None;
+    let mut artist = None;
+    let mut album = None;
+    let mut year = None;
+
+    let mut extract = |rev: &symphonia::core::meta::MetadataRevision| {
+        for tag in rev.tags() {
+            let val = tag.value.to_string();
+            let val = val.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match tag.std_key {
+                Some(StandardTagKey::TrackTitle) if title.is_none() => title = Some(val.to_string()),
+                Some(StandardTagKey::Artist) | Some(StandardTagKey::AlbumArtist) if artist.is_none() => artist = Some(val.to_string()),
+                Some(StandardTagKey::Album) if album.is_none() => album = Some(val.to_string()),
+                Some(StandardTagKey::Date) | Some(StandardTagKey::ReleaseDate) if year.is_none() => {
+                    let y: String = val.chars().take(4).collect();
+                    if y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) {
+                        year = Some(y);
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    if let Some(meta) = probed.metadata.get() {
+        if let Some(rev) = meta.current() {
+            extract(rev);
+        }
+    }
+    if let Some(rev) = probed.format.metadata().current() {
+        extract(rev);
+    }
+
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or("No audio track in file")?;
+    let duration = match (track.codec_params.n_frames, track.codec_params.sample_rate) {
+        (Some(frames), Some(sr)) if sr > 0 => frames as f64 / sr as f64,
+        _ => 0.0,
+    };
+
+    // Fallback to filename ("Artist - Title.ext" or "Title.ext") when tags are missing.
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled")
+        .trim();
+    if title.is_none() {
+        if let Some((a, t)) = stem.split_once(" - ") {
+            if artist.is_none() && !a.trim().is_empty() {
+                artist = Some(a.trim().to_string());
+            }
+            title = Some(t.trim().to_string());
+        } else {
+            title = Some(stem.to_string());
+        }
+    }
+
+    // Check for a matching sidecar .lrc file right next to the audio file.
+    let lrc_path = path.with_extension("lrc");
+    let sidecar_lrc = lrc_path.is_file().then(|| lrc_path.to_string_lossy().into_owned());
+
+    Ok(ProbedAudio {
+        title: title.unwrap_or_else(|| "Untitled".into()),
+        artist: artist.unwrap_or_else(|| "Unknown Artist".into()),
+        album: album.unwrap_or_default(),
+        year,
+        duration,
+        sidecar_lrc,
+    })
+}
 
 pub fn decode_file(path: &Path, target_sr: u32) -> Result<Vec<f32>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -190,6 +297,9 @@ impl StreamResampler {
 
 /// Save interleaved stereo as 16-bit WAV, atomically (write, then rename).
 pub fn write_wav(path: &Path, stereo: &[f32], rate: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     let tmp = path.with_extension("part");
     let spec = hound::WavSpec { channels: 2, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
     let mut w = hound::WavWriter::create(&tmp, spec).map_err(|e| e.to_string())?;
@@ -197,6 +307,33 @@ pub fn write_wav(path: &Path, stereo: &[f32], rate: u32) -> Result<(), String> {
         w.write_sample((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).map_err(|e| e.to_string())?;
     }
     w.finalize().map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Save interleaved stereo as lossless 16-bit FLAC, atomically (write, then rename).
+pub fn write_flac(path: &Path, stereo: &[f32], rate: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let samples: Vec<i32> = stereo
+        .iter()
+        .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i32)
+        .collect();
+    let cfg = FlacConfig::default()
+        .into_verified()
+        .map_err(|(_, e)| format!("FLAC config error: {e}"))?;
+    let source = MemSource::from_samples(&samples, 2, 16, rate as usize);
+    let mut stream = flacenc::encode_with_fixed_block_size(&cfg, source, cfg.block_size)
+        .map_err(|e| format!("FLAC encode error: {e}"))?;
+    // RFC 9639: fixed-blocksize FLAC streams must report min_block_size == max_block_size
+    // even when the final frame is shorter; otherwise strict decoders (Symphonia, libFLAC)
+    // treat the stream as variable-blocksize and reject the fixed-blocksize frame sync.
+    let bs = cfg.block_size;
+    let _ = stream.stream_info_mut().set_block_sizes(bs, bs);
+    let mut sink = ByteSink::new();
+    stream.write(&mut sink).map_err(|e| format!("FLAC write error: {e}"))?;
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, sink.as_slice()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 

@@ -1,9 +1,12 @@
 import { useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, onDownloadProgress, onTick } from "./lib/api";
+import { api, onCatalogUpdated, onDownloadProgress, onTick } from "./lib/api";
 import { closeSong, listenForSeparation } from "./lib/loader";
 import { handleTick, useStore } from "./lib/store";
-import { Back, Expand, Mic, Panel, Settings as SettingsIcon } from "./components/Icons";
+import { Catalog } from "./components/Catalog";
+import { Back, Expand, Library, ListMusic, Mic, Panel, Search as SearchIcon, Settings as SettingsIcon, Upload } from "./components/Icons";
+import { ImportModal } from "./components/ImportModal";
+import { QueueDrawer } from "./components/QueueDrawer";
 import { Search } from "./components/Search";
 import { openAudio, Settings } from "./components/Settings";
 import { Setup } from "./components/Setup";
@@ -44,12 +47,23 @@ async function toggleFullscreen() {
 
 function TitleBar() {
   const view = useStore((s) => s.view);
+  const lastHomeView = useStore((s) => s.lastHomeView);
   const sidebar = useStore((s) => s.sidebar);
+  const catalogCount = useStore((s) => s.catalog.tracks.length);
+  const queueCount = useStore((s) => s.queue.length);
+  const queueOpen = useStore((s) => s.queueOpen);
   const set = useStore((s) => s.set);
+  const setView = useStore((s) => s.setView);
+  const home = view === "search" || view === "catalog";
+
   return (
     <div className={`titlebar ${isMac ? "" : "win"}`} data-tauri-drag-region>
       {view === "stage" || view === "lab" ? (
-        <button className="icon-btn" onClick={view === "lab" ? () => set({ view: "search" }) : closeSong} title="Back to search (Esc)">
+        <button
+          className="icon-btn"
+          onClick={view === "lab" ? () => setView(lastHomeView) : closeSong}
+          title={lastHomeView === "catalog" ? "Back to catalog (Esc)" : "Back to search (Esc)"}
+        >
           <Back />
         </button>
       ) : (
@@ -58,12 +72,43 @@ function TitleBar() {
           Open Karaoke
         </div>
       )}
+
+      {home && (
+        <div className="nav-pills">
+          <button className={`nav-pill ${view === "search" ? "on" : ""}`} onClick={() => setView("search")}>
+            <SearchIcon /> Discover
+          </button>
+          <button className={`nav-pill ${view === "catalog" ? "on" : ""}`} onClick={() => setView("catalog")}>
+            <Library /> My Catalog
+            {catalogCount > 0 && <span className="nav-count">{catalogCount}</span>}
+          </button>
+        </div>
+      )}
+
       <div className="spacer" data-tauri-drag-region />
-      {view === "search" && (
-        <button className="btn small" onClick={() => set({ view: "lab" })} title="Test your sound">
-          <Mic /> Voice Lab
+
+      {home && (
+        <>
+          <button className="btn small" onClick={() => set({ importOpen: true })} title="Import local MP3/FLAC/WAV">
+            <Upload /> Import
+          </button>
+          <button className="btn small" onClick={() => setView("lab")} title="Test your sound">
+            <Mic /> Voice Lab
+          </button>
+        </>
+      )}
+
+      {view !== "setup" && view !== "boot" && (
+        <button
+          className={`btn small queue-btn ${queueOpen ? "primary" : ""}`}
+          onClick={() => set({ queueOpen: !queueOpen })}
+          title="Party queue"
+        >
+          <ListMusic />
+          {queueCount > 0 ? <span>{queueCount}</span> : "Queue"}
         </button>
       )}
+
       {(view === "stage" || view === "lab") && (
         <>
           <button className="icon-btn" onClick={toggleFullscreen} title="Fullscreen (F)">
@@ -75,7 +120,7 @@ function TitleBar() {
         </>
       )}
       {view !== "setup" && view !== "boot" && (
-        <button className="icon-btn" onClick={() => set({ settingsOpen: true })} title="Audio setup">
+        <button className="icon-btn" onClick={() => set({ settingsOpen: true })} title="Settings & audio setup">
           <SettingsIcon />
         </button>
       )}
@@ -115,17 +160,32 @@ function useShortcuts() {
       if (target.tagName === "INPUT" && (target as HTMLInputElement).type !== "range") return;
       if (target.tagName === "SELECT") return;
       const s = useStore.getState();
-      if (s.view === "lab") {
-        if (e.key === "Escape") {
-          if (s.settingsOpen) s.set({ settingsOpen: false });
-          else s.set({ view: "search" });
+      if (e.key === "Escape") {
+        if (s.importOpen) {
+          s.set({ importOpen: false });
+          return;
         }
+        if (s.queueOpen) {
+          s.set({ queueOpen: false });
+          return;
+        }
+        if (s.settingsOpen) {
+          s.set({ settingsOpen: false });
+          return;
+        }
+      }
+      if (s.view === "lab") {
+        if (e.key === "Escape") s.setView(s.lastHomeView);
         return;
       }
       if (s.view !== "stage" || !s.song) return;
       const nudge = (d: number) => {
         const song = useStore.getState().song!;
-        s.patchSong({ userOffset: Math.round((song.userOffset + d) * 100) / 100 });
+        const nextOffset = Math.round((song.userOffset + d) * 100) / 100;
+        s.patchSong({ userOffset: nextOffset });
+        if (song.catalogTrackId) {
+          void api.catalogUpdateTrack({ trackId: song.catalogTrackId, userOffset: nextOffset }).catch(() => {});
+        }
       };
       switch (e.key) {
         case " ":
@@ -176,8 +236,12 @@ export default function App() {
       const song = useStore.getState().song;
       if (song?.phase === "downloading") useStore.getState().patchSong({ progress: p.fraction });
     });
+    const cat = onCatalogUpdated(() => {
+      void useStore.getState().refreshCatalog();
+    });
     (async () => {
       const tools = await api.toolsStatus().catch(() => null);
+      await useStore.getState().refreshCatalog();
       useStore.setState({ tools, view: tools?.ready ? "search" : "setup" });
       await openAudio();
     })();
@@ -185,6 +249,7 @@ export default function App() {
       void tick.then((f) => f());
       stopSeparation();
       void dl.then((f) => f());
+      void cat.then((f) => f());
     };
   }, []);
 
@@ -193,9 +258,12 @@ export default function App() {
       <TitleBar />
       {view === "setup" && <Setup />}
       {view === "search" && <Search />}
+      {view === "catalog" && <Catalog />}
       {view === "stage" && <Stage />}
       {view === "lab" && <VoiceLab />}
       <Settings />
+      <ImportModal />
+      <QueueDrawer />
       <Toasts />
     </div>
   );

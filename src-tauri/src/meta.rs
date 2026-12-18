@@ -2,10 +2,10 @@
 //! lyrics from LRCLIB. All are free public APIs that need no key.
 
 use crate::tools::http;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SongMeta {
     pub id: String,
@@ -91,7 +91,7 @@ async fn deezer(query: &str) -> Result<Vec<SongMeta>, String> {
         .collect())
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Lyrics {
     /// LRC text with line (and sometimes word) timestamps.
