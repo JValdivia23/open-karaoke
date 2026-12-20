@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Open Karaoke installer for macOS and Linux.
 #
-#   curl -fsSL https://osmanahmadxai.github.io/open-karaoke/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/JValdivia23/open-karaoke/main/docs/install.sh | bash
 #
 # Downloads the latest release from GitHub and installs it. Files fetched
 # with curl aren't flagged as "downloaded from the internet", so the app
 # opens without the unverified-developer prompt that browser downloads get.
 set -euo pipefail
 
-REPO="osmanahmadxai/open-karaoke"
+REPO="JValdivia23/open-karaoke"
 BASE="https://github.com/$REPO/releases/latest/download"
 
 info() { printf '\033[1;35m==>\033[0m %s\n' "$*"; }
@@ -59,7 +59,7 @@ install_linux() {
   info "Installing to $app…"
   mkdir -p "$bin_dir" "$HOME/.local/share/applications" "$HOME/.local/share/icons"
   install -m 755 "$tmp/OpenKaraoke.AppImage" "$app"
-  curl -fsSL "https://osmanahmadxai.github.io/open-karaoke/icon.png" -o "$HOME/.local/share/icons/open-karaoke.png" || true
+  curl -fsSL "https://raw.githubusercontent.com/$REPO/main/docs/icon.png" -o "$HOME/.local/share/icons/open-karaoke.png" || true
   cat > "$HOME/.local/share/applications/open-karaoke.desktop" <<EOF
 [Desktop Entry]
 Type=Application

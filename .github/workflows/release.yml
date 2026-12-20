@@ -37,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev libclang-dev rpm
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev libclang-dev cmake rpm
 
       - uses: actions/setup-node@v4
         with:
@@ -64,16 +64,22 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LIBCLANG_PATH: ${{ runner.os == 'Windows' && 'C:\Program Files\LLVM\bin' || '' }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Open Karaoke ${{ github.ref_name }}
           releaseBody: |
             **Install with one command** (no security warnings):
 
-            - **macOS / Linux:** `curl -fsSL https://osmanahmadxai.github.io/open-karaoke/install.sh | bash`
-            - **Windows (PowerShell):** `irm https://raw.githubusercontent.com/osmanahmadxai/open-karaoke/main/docs/install.ps1 | iex`
+            - **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/JValdivia23/open-karaoke/main/docs/install.sh | bash`
+            - **Windows (PowerShell):** `irm https://raw.githubusercontent.com/JValdivia23/open-karaoke/main/docs/install.ps1 | iex`
 
-            More at https://osmanahmadxai.github.io/open-karaoke/
+            **Highlights in this fork:**
+            - Offline **Local Catalog** (`~/Music/Open Karaoke/Catalog`) with lossless FLAC stems, favorites, playlists, and a party queue
+            - **Local Audio Import** (MP3, FLAC, WAV, M4A, OGG, OPUS + sidecar `.lrc` or LRCLIB lookup)
+            - **Ground-truth vocal melody** with a **center-playhead piano roll** (past on left, upcoming original-singer notes on right) and octave-flexible melody-guided scoring
+            - **Local Whisper word-level lyrics auto-sync** (`ggml-small-q5_1.bin` + Needleman–Wunsch fuzzy alignment)
+            - PipeWire-friendly Linux audio buffer defaults (`Auto`) and non-blocking XRUN handling
           releaseDraft: false
           args: ${{ matrix.args }}
 
@@ -102,6 +108,8 @@ jobs:
 
       - name: Build installers
         if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          LIBCLANG_PATH: ${{ runner.os == 'Windows' && 'C:\Program Files\LLVM\bin' || '' }}
         run: npm run tauri build -- ${{ matrix.args }}
 
       - name: Upload installers

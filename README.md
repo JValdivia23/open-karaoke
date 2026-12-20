@@ -10,13 +10,15 @@ Free, open-source karaoke for your computer. Search any song, press start, and s
 
 [![Install](https://img.shields.io/badge/⬇_Install-Open_Karaoke-ff3d7f?style=for-the-badge)](#-install)
 
-[![Latest release](https://img.shields.io/github/v/release/osmanahmadxai/open-karaoke?color=c13cf0&label=release)](https://github.com/osmanahmadxai/open-karaoke/releases/latest)
-[![Build](https://img.shields.io/github/actions/workflow/status/osmanahmadxai/open-karaoke/release.yml?label=build)](https://github.com/osmanahmadxai/open-karaoke/actions)
+[![Latest release](https://img.shields.io/github/v/release/JValdivia23/open-karaoke?color=c13cf0&label=release)](https://github.com/JValdivia23/open-karaoke/releases/latest)
+[![Build](https://img.shields.io/github/actions/workflow/status/JValdivia23/open-karaoke/release.yml?label=build)](https://github.com/JValdivia23/open-karaoke/actions)
 [![License: MIT](https://img.shields.io/badge/license-MIT-7c3aed)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-555)
 ![Built with](https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%20%2B%20React-orange)
 
-[Install](#-install) · [Features](#-features) · [Screenshots](#-screenshots) · [How it works](#-how-it-works) · [Build from source](#-build-from-source) · [FAQ](#-faq)
+<sub>Fork of <a href="https://github.com/osmanahmadxai/open-karaoke">osmanahmadxai/open-karaoke</a> with a permanent offline catalog, local audio import, ground-truth vocal melody piano roll, and local Whisper word-level lyrics auto-sync.</sub>
+
+[Install](#-install) · [What's new in this fork](#-whats-new-in-this-fork) · [Features](#-features) · [Screenshots](#-screenshots) · [How it works](#-how-it-works) · [Build from source](#-build-from-source) · [FAQ](#-faq)
 
 </div>
 
@@ -32,6 +34,14 @@ Most karaoke apps are subscription services with a limited catalogue, and the fr
 - 🌐 **Nothing to set up.** No account, no API keys, no plugins. All you need is an internet connection.
 - 💸 **Free and open source** under the MIT license.
 
+## 🚀 What's new in this fork
+
+- 📚 **Permanent offline Local Catalog.** Save any song permanently to `~/Music/Open Karaoke/Catalog` (configurable in **Settings**, never auto-pruned) with **lossless FLAC stem compression** (~45–65% smaller than raw WAVs), offline search/filter, favorites, custom **playlists**, and a **party queue**. The catalog folder is 100% portable across Linux, Windows, and macOS.
+- 📂 **Local audio file import.** Import your own MP3, FLAC, WAV, M4A, OGG, or OPUS files without YouTube—tags, duration, and matching sidecar `.lrc` files are probed automatically (with optional LRCLIB lookup), separated locally with AI, and saved as permanent FLAC stems.
+- 🎹 **Ground-truth vocal melody & center-playhead piano roll.** Extracts the original singer's real pitch contour and note bars from the isolated vocal stem (cached as `melody.json`). The Stage piano roll places the real-time playhead in the **center**—past trail on the left, incoming reference notes scrolling in from the right—with hit glow, octave-guide bars, and **octave-flexible melody-guided scoring**.
+- ✨ **Local Whisper word-level lyrics auto-sync.** Click **Auto-sync lyrics (Whisper)** in **Song → Lyrics timing** (or on any track in **My Catalog**) to run local `whisper.cpp` (`ggml-small-q5_1.bin`, downloaded lazily on first use) over the isolated acapella stem and align lyrics via Needleman–Wunsch fuzzy DP. Fixes bridge/version timing drift, upgrades plain lyrics to word-by-word Enhanced LRC, or generates synced lyrics from scratch when none exist.
+- 🐧 **PipeWire-friendly Linux audio.** Defaults to `Auto` (`cpal::BufferSize::Default`) on Linux so PipeWire/ALSA negotiates a glitch-free buffer, and ignores transient recoverable `Xrun` spikes instead of spamming error toasts.
+
 ## ⬇ Install
 
 Install with one command. It downloads the latest version, installs it and opens it, with no "unverified developer" warnings.
@@ -39,16 +49,16 @@ Install with one command. It downloads the latest version, installs it and opens
 **macOS:** open **Terminal** (⌘ Space → "Terminal") and run:
 
 ```bash
-curl -fsSL https://osmanahmadxai.github.io/open-karaoke/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/JValdivia23/open-karaoke/main/docs/install.sh | bash
 ```
 
 **Windows:** open **PowerShell** (Windows key → "PowerShell") and run:
 
 ```powershell
-irm https://raw.githubusercontent.com/osmanahmadxai/open-karaoke/main/docs/install.ps1 | iex
+irm https://raw.githubusercontent.com/JValdivia23/open-karaoke/main/docs/install.ps1 | iex
 ```
 
-**Linux:** in a terminal, run the same command as macOS. Open Karaoke is added to your app menu.
+**Linux (x86_64):** in a terminal, run the same command as macOS. On Linux ARM64 (e.g. Apple Silicon Linux), [build from source](#-build-from-source).
 
 Run the same command again any time to update to the newest version. The installers are short, readable scripts: [install.sh](docs/install.sh) · [install.ps1](docs/install.ps1).
 
@@ -127,9 +137,19 @@ Run the same command again any time to update to the newest version. The install
 ### 🎚 Vocal channel strip
 Noise gate (with hold) · low-cut · three-band EQ (warmth, presence, air) · split-band de-esser · one-knob compressor · stereo ping-pong echo · Freeverb-style reverb with pre-delay. Presets: Dry, Studio, Arena, Club echo, Radio.
 
+### 📚 Local catalog, playlists & queue
+- **Save permanently as FLAC.** Click **Save** on stage (or in the **Song** tab) to store the song's metadata, synced lyrics, lyric timing offset, reference melody, and lossless **FLAC** stems in `~/Music/Open Karaoke/Catalog` (or any folder you choose in **Settings**). Saved tracks work 100% offline and are never evicted by the 3 GB cache pruner.
+- **Import local files.** Drop in your own MP3, FLAC, WAV, M4A, OGG, or OPUS tracks via **Import**—Open Karaoke reads embedded tags, auto-detects matching `.lrc` sidecar files (or searches LRCLIB), separates vocals locally, and saves the stems permanently.
+- **Favorites, playlists & party queue.** Filter **My Catalog** by all saved songs, favorites, local imports, or custom playlists. Queue individual songs or entire playlists into the slide-over **Up next** drawer, reorder tracks, and roll straight into the next song from the end-of-song score card.
+
+### ✨ Auto-sync lyrics (local Whisper)
+- **Fix version & bridge drift.** When LRCLIB's synced lyrics come from a different studio edit (longer/shorter intro or instrumental bridge), click **Auto-sync lyrics (Whisper)** in **Song → Lyrics timing** or on any track in **My Catalog**.
+- **Word-by-word Enhanced LRC.** Runs `whisper.cpp` with DTW token timestamps on the isolated acapella vocal stem, then snaps your lyrics onto the real timestamps via Needleman–Wunsch fuzzy alignment (preserving original spelling and handling instrumental bridges without smearing).
+- **Works with plain or missing lyrics.** Upgrades plain-text lyrics to word-level timing, or transcribes synced lyrics from scratch when LRCLIB has nothing.
+
 ### 🏆 Performance
-- **Live pitch graph** with scale-note lanes and a tuner readout.
-- **Scoring:** pitch accuracy, points, streaks and a grade at the end of the song.
+- **Center-playhead pitch piano roll** with scale-note lanes, incoming ground-truth reference melody bars + vocal contour on the right, your raw + tuned voice trail on the left, dashed octave-guide bars when singing in another register, and a live tuner readout.
+- **Melody-guided scoring:** grades pitch accuracy directly against the original singer's vocal line (octave-flexible), with points, streaks, and a grade at the end of the song.
 - **Recording** of the full mix to 24-bit WAV in `Music/Open Karaoke`, with automatic latency compensation so your voice lines up with the music.
 - **Fullscreen stage mode** for parties.
 
@@ -178,14 +198,18 @@ mic → low-cut → gate → McLeod pitch detector (every 4 ms)
 - **Key detection** compares a whole-song chromagram with the Krumhansl–Kessler key profiles.
 - **Vocal separation** runs the MDX-Net model on overlapping 6-second chunks of the song's spectrogram (a PyTorch-compatible STFT written in Rust), keeping each chunk's clean centre. Finished chunks stream into a lock-free buffer that the audio thread plays from while the rest is still being separated.
 
+- **Reference melody extraction** runs the McLeod Pitch Method offline over the isolated vocal stem (20 ms hop, adaptive RMS bleed gate, 5-frame median smoothing) to produce quantized note bars and a continuous pitch contour, streamed live during separation and cached as `melody.json`.
+- **Lyrics auto-sync** resamples the isolated vocal stem to 16 kHz mono and runs local `whisper.cpp` (`whisper-rs`, `ggml-small-q5_1.bin` with DTW token timestamps), followed by Needleman–Wunsch fuzzy word alignment and bridge-aware interpolation to emit Enhanced LRC (`<mm:ss.xx>`).
+- **Local catalog storage** keeps `catalog.json`, `melody.json`, and pure-Rust `flacenc` lossless 16-bit FLAC stems in `~/Music/Open Karaoke/Catalog` (outside `~/.cache/`).
+
 **Why Rust and not a browser audio stack?** You hear your own voice through the app. A browser audio stack typically adds 30–50 ms of round-trip delay, which is enough to throw off your timing. Native audio through [cpal](https://github.com/RustAudio/cpal), plus a lock-free design, keeps that delay low.
 
 ## 🛠 Build from source
 
-**Requirements:** [Rust](https://rustup.rs) (stable), Node.js 20+, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS. On Linux you also need `libasound2-dev` and `libclang-dev`.
+**Requirements:** [Rust](https://rustup.rs) (stable), Node.js 20+, CMake, a C++ compiler, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS. On Linux you also need `libasound2-dev` and `libclang-dev` (on Windows, LLVM/Clang for `bindgen`).
 
 ```bash
-git clone https://github.com/osmanahmadxai/open-karaoke.git
+git clone https://github.com/JValdivia23/open-karaoke.git
 cd open-karaoke
 npm install
 npm run app        # run in development mode with hot reload
@@ -203,21 +227,23 @@ cd src-tauri && cargo test
 
 ```
 src/                    React + TypeScript UI
-  components/           Stage, Lyrics, PitchGraph, VoiceLab, Panels, Search, …
-  lib/                  API bindings, store, LRC parser, source ranking, presets
+  components/           Stage, Lyrics, PitchGraph, Catalog, ImportModal, QueueDrawer, VoiceLab, Panels, Search, …
+  lib/                  API bindings, store, loader, LRC parser, source ranking, presets
 src-tauri/src/
   audio/engine.rs       cpal I/O, lock-free rings, recorder, Voice Lab takes, drone
   audio/chain.rs        complete vocal chain and autotune controller
   audio/pitch.rs        McLeod pitch detector
   audio/psola.rs        TD-PSOLA pitch/formant shifter
   audio/separate.rs     AI vocal separation (MDX-Net, STFT, streaming buffer)
-  audio/analysis.rs     key detection, basic vocal remover
+  audio/analysis.rs     key detection, reference melody extraction, basic vocal remover
+  audio/align.rs        local Whisper DTW transcription + fuzzy Needleman–Wunsch lyrics aligner
   audio/stretch.rs      key/tempo change (Signalsmith Stretch)
-  audio/decode.rs       Symphonia decoding + rubato resampling
+  audio/decode.rs       Symphonia decoding/probing, rubato resampling, WAV & pure-Rust FLAC encoding
+  catalog.rs            permanent offline catalog, FLAC stems, local import, playlists, melody cache
   youtube.rs            search & download through yt-dlp
   meta.rs               iTunes/Deezer search, LRCLIB lyrics
-  tools.rs              first-run install of yt-dlp, Deno and the AI model (SHA-256 verified)
-docs/                   download page (GitHub Pages) and screenshots
+  tools.rs              first-run install of yt-dlp, Deno, MDX-Net & lazy Whisper model
+docs/                   download page and install scripts
 ```
 </details>
 
@@ -278,10 +304,11 @@ In `Music/Open Karaoke` inside your home folder. The folder button in the Voice 
 
 ## 🗺 Roadmap
 
-- [ ] Melody-guided scoring (compare against the original vocal line, not only the key)
-- [ ] GPU acceleration for separation (CoreML / DirectML)
+- [x] Melody-guided scoring (compare against the original vocal line, with center-playhead piano roll)
+- [x] Permanent offline catalog with FLAC stems, local file import, playlists, and party queue
+- [x] Local Whisper word-level lyrics auto-sync
+- [ ] GPU acceleration for separation & Whisper (CoreML / DirectML / Vulkan)
 - [ ] Duet mode with two microphones
-- [ ] Playlists and a party queue
 - [ ] Interface translations
 - [ ] Signed and notarized builds
 
@@ -297,7 +324,7 @@ Ideas and pull requests are welcome. Open an [issue](https://github.com/osmanahm
 ## 🙏 Acknowledgements
 
 Open Karaoke stands on the shoulders of great open-source projects and free services:
-[Tauri](https://tauri.app) · [cpal](https://github.com/RustAudio/cpal) · [Symphonia](https://github.com/pdeljanov/Symphonia) · [rubato](https://github.com/HEnquist/rubato) · [RustFFT](https://github.com/ejmahler/RustFFT) · [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) · [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui) & the MDX-Net model authors · [ONNX Runtime](https://onnxruntime.ai) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [Deno](https://deno.com) · [LRCLIB](https://lrclib.net) · [iTunes Search API](https://performance-partners.apple.com/search-api) · [Deezer API](https://developers.deezer.com) · [React](https://react.dev) · [Zustand](https://github.com/pmndrs/zustand)
+[Tauri](https://tauri.app) · [cpal](https://github.com/RustAudio/cpal) · [Symphonia](https://github.com/pdeljanov/Symphonia) · [rubato](https://github.com/HEnquist/rubato) · [RustFFT](https://github.com/ejmahler/RustFFT) · [flacenc](https://github.com/yotarok/flacenc-rs) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp) & [whisper-rs](https://github.com/tazz4843/whisper-rs) · [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) · [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui) & the MDX-Net model authors · [ONNX Runtime](https://onnxruntime.ai) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [Deno](https://deno.com) · [LRCLIB](https://lrclib.net) · [iTunes Search API](https://performance-partners.apple.com/search-api) · [Deezer API](https://developers.deezer.com) · [React](https://react.dev) · [Zustand](https://github.com/pmndrs/zustand)
 
 ## ⚖️ Legal
 

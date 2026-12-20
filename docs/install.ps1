@@ -1,6 +1,6 @@
 # Open Karaoke installer for Windows.
 #
-#   irm https://raw.githubusercontent.com/osmanahmadxai/open-karaoke/main/docs/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/JValdivia23/open-karaoke/main/docs/install.ps1 | iex
 #
 # Downloads the latest release from GitHub and installs it for the current
 # user (no admin rights). Files fetched this way aren't flagged as
@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # the progress bar makes downloads far slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$url = 'https://github.com/osmanahmadxai/open-karaoke/releases/latest/download/OpenKaraoke-Windows-Setup.exe'
+$url = 'https://github.com/JValdivia23/open-karaoke/releases/latest/download/OpenKaraoke-Windows-Setup.exe'
 $setup = Join-Path $env:TEMP 'OpenKaraoke-Setup.exe'
 
 Write-Host '==> Downloading Open Karaoke for Windows...' -ForegroundColor Magenta
