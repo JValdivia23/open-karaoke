@@ -59,12 +59,16 @@ jobs:
         working-directory: src-tauri
         run: cargo test --lib
 
+      - name: Configure libclang on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
       - name: Build and publish release
         if: startsWith(github.ref, 'refs/tags/')
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LIBCLANG_PATH: ${{ runner.os == 'Windows' && 'C:\Program Files\LLVM\bin' || '' }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Open Karaoke ${{ github.ref_name }}
@@ -77,6 +81,7 @@ jobs:
             **Highlights in this fork:**
             - Offline **Local Catalog** (`~/Music/Open Karaoke/Catalog`) with lossless FLAC stems, favorites, playlists, and a party queue
             - **Local Audio Import** (MP3, FLAC, WAV, M4A, OGG, OPUS + sidecar `.lrc` or LRCLIB lookup)
+            - **Selectable AI separation models** — **Karaoke 2** (keep chorus & backing vocals), **Inst HQ 5** (cleanest full instrumental), and **Inst HQ 3**
             - **Ground-truth vocal melody** with a **center-playhead piano roll** (past on left, upcoming original-singer notes on right) and octave-flexible melody-guided scoring
             - **Local Whisper word-level lyrics auto-sync** (`ggml-small-q5_1.bin` + Needleman–Wunsch fuzzy alignment)
             - PipeWire-friendly Linux audio buffer defaults (`Auto`) and non-blocking XRUN handling
@@ -108,8 +113,6 @@ jobs:
 
       - name: Build installers
         if: "!startsWith(github.ref, 'refs/tags/')"
-        env:
-          LIBCLANG_PATH: ${{ runner.os == 'Windows' && 'C:\Program Files\LLVM\bin' || '' }}
         run: npm run tauri build -- ${{ matrix.args }}
 
       - name: Upload installers
