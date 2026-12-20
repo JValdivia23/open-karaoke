@@ -441,9 +441,18 @@ export function Catalog() {
                     {t.title}
                     {t.sourceType === "local" && <span className="pill">Local</span>}
                     {t.hasStems ? (
-                      <span className="pill ok" title="Compressed lossless stems saved on disk">
-                        {t.stemFormat.toUpperCase()} · {formatBytes(t.stemBytes)}
-                      </span>
+                      <>
+                        <span className="pill ok" title="Compressed lossless stems saved on disk">
+                          {t.stemFormat.toUpperCase()} · {formatBytes(t.stemBytes)}
+                        </span>
+                        {t.sepModel === "kara_2" ? (
+                          <span className="pill ok">Karaoke 2</span>
+                        ) : t.sepModel === "inst_hq_5" ? (
+                          <span className="pill">HQ 5</span>
+                        ) : (
+                          <span className="pill">HQ 3</span>
+                        )}
+                      </>
                     ) : (
                       <span className="pill warn">Separates on play</span>
                     )}

@@ -261,12 +261,17 @@ export function SongPanel() {
   const [tempo, setTempo] = useState(1);
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState<SyncProgress | null>(null);
+  const [pickedModel, setPickedModel] = useState<string>("");
   const timer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     setSemi(info?.semitones ?? 0);
     setTempo(info?.tempo ?? 1);
   }, [info?.semitones, info?.tempo]);
+
+  useEffect(() => {
+    setPickedModel(info?.sepModel ?? sepModels?.active ?? "kara_2");
+  }, [info?.sepModel, sepModels?.active, song?.sourceId]);
 
   const autoSyncLyrics = async () => {
     if (!song || syncing) return;
@@ -301,7 +306,7 @@ export function SongPanel() {
 
   const catalogTrack =
     catalog.tracks.find((t) => t.id === song.catalogTrackId || (song.sourceId && t.sourceId === song.sourceId)) ?? null;
-  const separating = !!info?.separating;
+  const separating = song.phase === "separating" || !!info?.separating;
   const commit = (s: number, t: number) => {
     setSemi(s);
     setTempo(t);
@@ -523,22 +528,51 @@ export function SongPanel() {
             info?.sepModel === "kara_2" && !info.vocalRemoved ? (
               <span className="badge">Keeps chorus</span>
             ) : info?.sepModel && !info.vocalRemoved ? (
-              <span className="badge muted">{sepModels.models.find((m) => m.id === info.sepModel)?.id === "inst_hq_5" ? "HQ 5" : "HQ 3"}</span>
+              <span className="badge muted">{info.sepModel === "inst_hq_5" ? "HQ 5" : "HQ 3"}</span>
             ) : null
           }
         >
           <Select
-            value={info?.sepModel ?? sepModels.active}
+            value={pickedModel || info?.sepModel || sepModels.active}
             options={sepModels.models.map((m) => ({
-              label: `${m.name}${m.installed ? "" : " (~55 MB)"}`,
+              label: `${m.name}${m.id === sepModels.active ? " (Default)" : ""}${m.installed ? "" : " · ~55 MB"}`,
               value: m.id,
             }))}
-            onChange={(v) => {
-              if (v !== info?.sepModel) void reseparateWithModel(v);
-            }}
+            onChange={(v) => setPickedModel(v)}
           />
+          <div className="row" style={{ marginTop: 8, gap: 8 }}>
+            <button
+              className={`btn small ${pickedModel && pickedModel !== info?.sepModel ? "primary" : ""}`}
+              style={{ flex: 1 }}
+              disabled={separating || busyLoading || !pickedModel}
+              onClick={() => void reseparateWithModel(pickedModel)}
+            >
+              {separating
+                ? "Separating…"
+                : pickedModel !== info?.sepModel
+                  ? "Re-separate with model"
+                  : "Re-separate"}
+            </button>
+            <button
+              className="btn small"
+              disabled={!pickedModel || pickedModel === sepModels.active}
+              title="Use this model by default for all future songs"
+              onClick={async () => {
+                try {
+                  const updated = await api.setSeparationModel(pickedModel);
+                  useStore.setState({ sepModels: updated });
+                  const chosen = updated.models.find((m) => m.id === updated.active);
+                  toast(`Default model: ${chosen?.name ?? updated.active}`, "success");
+                } catch (e) {
+                  toast(errorText(e), "error");
+                }
+              }}
+            >
+              {pickedModel === sepModels.active ? "✓ Default" : "Set default"}
+            </button>
+          </div>
           <p className="help">
-            Switch models to re-separate this track (e.g. keep chorus harmonies or strip all vocals). Saved catalog stems update automatically.
+            Pick a model and click <b>Re-separate</b> to rebuild this track&apos;s stems (saved catalog FLAC stems update automatically).
           </p>
         </Group>
       )}

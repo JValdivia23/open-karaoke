@@ -234,9 +234,12 @@ async function separateIntoStage(
 ) {
   const existingCatalogId =
     catalogTrackId ?? st().catalog.tracks.find((t) => t.sourceId === sourceId || t.id === sourceId)?.id ?? null;
+  const modelName = modelId
+    ? st().sepModels?.models.find((m) => m.id === modelId)?.name
+    : undefined;
   st().patchSong({
     phase: "separating",
-    message: "Separating the vocals with AI…",
+    message: modelName ? `Separating with ${modelName}…` : "Separating the vocals with AI…",
     sourceId,
     sourcePath: path || st().song?.sourcePath || null,
     catalogTrackId: existingCatalogId,
@@ -343,6 +346,7 @@ export async function reseparateWithModel(modelId: string) {
   const token = ++loadToken;
   await api.pause().catch(() => {});
   resetPitchTrail();
+  useStore.setState({ pos: 0, ended: false, playing: false });
   st().patchSong({ info: null, melody: null });
   await separateIntoStage(song.sourcePath ?? "", song.sourceId, token, song.catalogTrackId ?? undefined, modelId, true);
 }
