@@ -67,6 +67,20 @@ export interface SongInfo {
   /** The AI is still separating; playback can already start. */
   separating: boolean;
   vocalRemoved: boolean;
+  sepModel: string | null;
+}
+
+export interface SeparationModelItem {
+  id: string;
+  name: string;
+  description: string;
+  keepsBacking: boolean;
+  installed: boolean;
+}
+
+export interface SeparationModelsState {
+  active: string;
+  models: SeparationModelItem[];
 }
 
 export interface SeparateProgress {
@@ -123,6 +137,7 @@ export interface CatalogTrack {
   stemFormat: string;
   stemBytes: number;
   hasStems: boolean;
+  sepModel?: string;
 }
 
 export interface Playlist {
@@ -221,12 +236,15 @@ export interface Tick {
 export const api = {
   toolsStatus: () => invoke<ToolStatus>("tools_status"),
   toolsInstall: () => invoke<ToolStatus>("tools_install"),
+  separationModels: () => invoke<SeparationModelsState>("separation_models"),
+  setSeparationModel: (modelId: string) => invoke<SeparationModelsState>("set_separation_model", { modelId }),
   searchSongs: (query: string) => invoke<SongMeta[]>("search_songs", { query }),
   getLyrics: (m: SongMeta) =>
     invoke<Lyrics>("get_lyrics", { artist: m.artist, title: m.title, album: m.album, duration: m.duration }),
   ytSearch: (query: string, limit = 10) => invoke<Video[]>("yt_search", { query, limit }),
   ytDownload: (id: string) => invoke<string>("yt_download", { id }),
-  songSeparate: (path: string, id: string, job: number) => invoke<SongInfo>("song_separate", { path, id, job }),
+  songSeparate: (path: string, id: string, job: number, model: string | null = null, force = false) =>
+    invoke<SongInfo>("song_separate", { path, id, job, model, force }),
   stemsCached: (ids: string[]) => invoke<string[]>("stems_cached", { ids }),
   songVocalRemoval: (path: string) => invoke<SongInfo>("song_vocal_removal", { path }),
   songTransform: (semitones: number, tempo: number) => invoke<SongInfo>("song_transform", { semitones, tempo }),

@@ -7,6 +7,7 @@ import {
   type Lyrics,
   type ReferenceMelody,
   type Score,
+  type SeparationModelsState,
   type SeparateProgress,
   type SongInfo,
   type SongMeta,
@@ -115,6 +116,7 @@ interface Store {
   history: SongMeta[];
   catalog: CatalogData;
   catalogStatus: CatalogStatus | null;
+  sepModels: SeparationModelsState | null;
   queue: QueueItem[];
   importOpen: boolean;
   queueOpen: boolean;
@@ -138,6 +140,7 @@ interface Store {
   myPresets: MyPreset[];
 
   refreshCatalog: () => Promise<void>;
+  refreshSepModels: () => Promise<void>;
   enqueue: (meta: SongMeta, catalogTrackId?: string, next?: boolean) => void;
   enqueueMany: (items: { meta: SongMeta; catalogTrackId?: string }[]) => void;
   dequeue: (qid: string) => void;
@@ -203,6 +206,7 @@ export const useStore = create<Store>((set, get) => ({
   history: loadList<SongMeta>(HISTORY_KEY),
   catalog: { version: 1, tracks: [], playlists: [] },
   catalogStatus: null,
+  sepModels: null,
   queue: loadList<QueueItem>(QUEUE_KEY),
   importOpen: false,
   queueOpen: false,
@@ -228,6 +232,14 @@ export const useStore = create<Store>((set, get) => ({
     try {
       const [catalog, catalogStatus] = await Promise.all([api.catalogGet(), api.catalogStatus()]);
       set({ catalog, catalogStatus });
+    } catch {
+      /* ignore */
+    }
+  },
+  refreshSepModels: async () => {
+    try {
+      const sepModels = await api.separationModels();
+      set({ sepModels });
     } catch {
       /* ignore */
     }

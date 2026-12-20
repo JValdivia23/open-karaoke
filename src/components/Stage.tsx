@@ -275,6 +275,11 @@ export function Stage() {
               </span>
             )}
             {song.info?.vocalRemoved && <span className="chip">Basic vocal remover</span>}
+            {!song.info?.vocalRemoved && song.info?.sepModel === "kara_2" && (
+              <span className="chip" title="Separated with UVR Karaoke 2 — chorus and backing vocals are kept in the track">
+                Backing vocals kept
+              </span>
+            )}
             {song.info?.separating && song.separation && (
               <span className="chip" title="The AI keeps separating the rest of the song while you sing">
                 <span className="spinner" style={{ width: 11, height: 11, borderWidth: 1.5 }} />

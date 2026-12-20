@@ -25,8 +25,9 @@ pub fn deno_path(dir: &Path) -> PathBuf {
     dir.join(exe("deno"))
 }
 
-pub fn model_path(dir: &Path) -> PathBuf {
-    dir.join("models").join(crate::audio::separate::MODEL.file)
+pub fn model_path_for(dir: &Path, model_id: &str) -> PathBuf {
+    let m = crate::audio::separate::model_by_id(model_id);
+    dir.join("models").join(m.file)
 }
 
 pub const WHISPER_MODEL_FILE: &str = "ggml-small-q5_1.bin";
@@ -71,7 +72,7 @@ pub struct ToolStatus {
 pub fn status(dir: &Path) -> ToolStatus {
     let ytdlp = ytdlp_path(dir).is_file();
     let deno = deno_path(dir).is_file();
-    let model = model_path(dir).is_file();
+    let model = crate::audio::separate::MODELS.iter().any(|m| dir.join("models").join(m.file).is_file());
     let model_ok = model || !crate::audio::separate::AVAILABLE;
     ToolStatus { ready: ytdlp && deno && model_ok, ytdlp, deno, model }
 }
@@ -167,17 +168,22 @@ pub async fn install(app: &AppHandle, dir: &Path) -> Result<ToolStatus, String> 
     Ok(status(dir))
 }
 
-/// Download the separation model if missing, verifying its SHA-256.
+/// Download the default separation model if missing, verifying its SHA-256.
 pub async fn ensure_model(app: &AppHandle, dir: &Path) -> Result<PathBuf, String> {
+    ensure_model_by_id(app, dir, crate::audio::separate::MODEL.id).await
+}
+
+/// Download a specific separation model if missing, verifying its SHA-256.
+pub async fn ensure_model_by_id(app: &AppHandle, dir: &Path, model_id: &str) -> Result<PathBuf, String> {
     use sha2::{Digest, Sha256};
-    let path = model_path(dir);
+    let model = crate::audio::separate::model_by_id(model_id);
+    let path = model_path_for(dir, model.id);
     if path.is_file() {
         return Ok(path);
     }
-    let model = &crate::audio::separate::MODEL;
     tokio::fs::create_dir_all(path.parent().unwrap()).await.map_err(|e| e.to_string())?;
     let tmp = path.with_extension("download");
-    download(app, model.url, &tmp, "model", "AI vocal separation model").await?;
+    download(app, model.url, &tmp, "model", model.name).await?;
     let check = tmp.clone();
     let digest = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let mut file = std::fs::File::open(&check).map_err(|e| e.to_string())?;

@@ -55,10 +55,17 @@ pub struct CatalogTrack {
     pub stem_bytes: u64,
     #[serde(default)]
     pub has_stems: bool,
+    /// Separation model id that built this track's stems (`"kara_2"`, `"inst_hq_5"`, `"inst_hq_3"`).
+    #[serde(default = "default_sep_model")]
+    pub sep_model: String,
 }
 
 fn default_stem_format() -> String {
     "flac".into()
+}
+
+fn default_sep_model() -> String {
+    "inst_hq_3".into()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -104,28 +111,52 @@ pub struct CatalogStatus {
 #[serde(rename_all = "camelCase")]
 struct AppConfig {
     catalog_dir: Option<String>,
+    separation_model: Option<String>,
+}
+
+fn load_app_config(config_path: &Path) -> AppConfig {
+    std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_app_config(config_path: &Path, cfg: &AppConfig) -> Result<(), String> {
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let tmp = config_path.with_extension("json.part");
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, config_path).map_err(|e| e.to_string())
 }
 
 pub fn load_catalog_dir(config_path: &Path, default_dir: &Path) -> PathBuf {
-    if let Ok(raw) = std::fs::read_to_string(config_path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
-            if let Some(dir) = cfg.catalog_dir.filter(|s| !s.trim().is_empty()) {
-                return PathBuf::from(dir);
-            }
-        }
+    let cfg = load_app_config(config_path);
+    if let Some(dir) = cfg.catalog_dir.filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(dir);
     }
     default_dir.to_path_buf()
 }
 
 pub fn save_catalog_dir(config_path: &Path, dir: Option<&Path>) -> Result<(), String> {
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let cfg = AppConfig { catalog_dir: dir.map(|p| p.to_string_lossy().into_owned()) };
-    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    let tmp = config_path.with_extension("json.part");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, config_path).map_err(|e| e.to_string())
+    let mut cfg = load_app_config(config_path);
+    cfg.catalog_dir = dir.map(|p| p.to_string_lossy().into_owned());
+    save_app_config(config_path, &cfg)
+}
+
+pub fn load_separation_model(config_path: &Path) -> String {
+    let cfg = load_app_config(config_path);
+    let id = cfg.separation_model.unwrap_or_else(|| crate::audio::separate::MODEL.id.into());
+    crate::audio::separate::model_by_id(&id).id.to_string()
+}
+
+pub fn save_separation_model(config_path: &Path, model_id: &str) -> Result<String, String> {
+    let resolved = crate::audio::separate::model_by_id(model_id).id.to_string();
+    let mut cfg = load_app_config(config_path);
+    cfg.separation_model = Some(resolved.clone());
+    save_app_config(config_path, &cfg)?;
+    Ok(resolved)
 }
 
 pub fn track_dir(catalog_dir: &Path, track_id: &str) -> Result<PathBuf, String> {
@@ -231,16 +262,24 @@ pub struct CatalogStore {
     pub config_path: PathBuf,
     pub default_dir: PathBuf,
     pub dir: PathBuf,
+    pub separation_model: String,
     pub data: CatalogData,
 }
 
 impl CatalogStore {
     pub fn open(config_path: PathBuf, default_dir: PathBuf) -> Self {
         let dir = load_catalog_dir(&config_path, &default_dir);
+        let separation_model = load_separation_model(&config_path);
         let _ = std::fs::create_dir_all(&dir);
-        let mut store = Self { config_path, default_dir, dir, data: CatalogData::default() };
+        let mut store = Self { config_path, default_dir, dir, separation_model, data: CatalogData::default() };
         store.reload();
         store
+    }
+
+    pub fn set_separation_model(&mut self, model_id: &str) -> Result<String, String> {
+        let resolved = save_separation_model(&self.config_path, model_id)?;
+        self.separation_model = resolved.clone();
+        Ok(resolved)
     }
 
     fn index_path(&self) -> PathBuf {
@@ -352,6 +391,7 @@ impl CatalogStore {
         duration: Option<f64>,
         bytes: u64,
         format: &str,
+        sep_model: Option<&str>,
     ) -> Result<Option<CatalogTrack>, String> {
         let Some(t) = self.data.tracks.iter_mut().find(|t| t.id == track_id) else {
             return Ok(None);
@@ -359,6 +399,9 @@ impl CatalogStore {
         t.has_stems = true;
         t.stem_bytes = bytes;
         t.stem_format = format.to_string();
+        if let Some(m) = sep_model {
+            t.sep_model = m.to_string();
+        }
         if key.is_some() {
             t.key = key;
         }
@@ -578,6 +621,7 @@ impl CatalogStore {
             stem_format: "flac".into(),
             stem_bytes: 0,
             has_stems: false,
+            sep_model: self.separation_model.clone(),
         };
         let saved = self.upsert_track(track)?;
         Ok((saved, dest))
@@ -647,6 +691,7 @@ mod tests {
             stem_format: "flac".into(),
             stem_bytes: 0,
             has_stems: false,
+            sep_model: "inst_hq_3".into(),
         };
         let saved = store.upsert_track(track).unwrap();
         assert!(saved.has_stems);

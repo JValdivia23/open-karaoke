@@ -24,7 +24,7 @@ pub const AVAILABLE: bool = cfg!(has_ort);
 /// The model works on 44.1 kHz stereo.
 pub const MODEL_RATE: u32 = 44_100;
 
-/// Hyper-parameters of UVR-MDX-NET-Inst_HQ_3 (from UVR's model table).
+/// Hyper-parameters of an MDX-Net model (from UVR's model table).
 #[derive(Clone, Copy, Debug)]
 pub struct MdxConfig {
     pub n_fft: usize,
@@ -38,22 +38,66 @@ pub struct MdxConfig {
 impl MdxConfig {
     /// UVR-MDX-NET-Inst_HQ_3, as listed in UVR's model table.
     pub const INST_HQ_3: Self = Self { n_fft: 6144, hop: 1024, dim_f: 3072, dim_t: 256, compensate: 1.022 };
+    /// UVR-MDX-NET-Inst_HQ_5: newer, cleaner full instrumental (strips all vocals).
+    pub const INST_HQ_5: Self = Self { n_fft: 5120, hop: 1024, dim_f: 2560, dim_t: 256, compensate: 1.01 };
+    /// UVR_MDXNET_KARA_2: removes lead vocals while keeping chorus & backing vocals.
+    pub const KARA_2: Self = Self { n_fft: 5120, hop: 1024, dim_f: 2048, dim_t: 256, compensate: 1.065 };
 }
 
-/// The separation model shipped with Open Karaoke.
+/// A vocal-separation ONNX model supported by Open Karaoke.
+#[derive(Clone, Copy, Debug)]
 pub struct ModelInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub keeps_backing: bool,
     pub file: &'static str,
     pub url: &'static str,
     pub sha256: &'static str,
     pub config: MdxConfig,
 }
 
-pub const MODEL: ModelInfo = ModelInfo {
+pub const MODEL_KARA_2: ModelInfo = ModelInfo {
+    id: "kara_2",
+    name: "Karaoke (Keep backing vocals)",
+    description: "Removes lead singer while keeping chorus harmonies & backing vocals (UVR Karaoke 2).",
+    keeps_backing: true,
+    file: "UVR_MDXNET_KARA_2.onnx",
+    url: "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR_MDXNET_KARA_2.onnx",
+    sha256: "bf32e15105a09c0f7dddd2b67346146334d6f3ecb399ed7638eba2ab07cbf5f4",
+    config: MdxConfig::KARA_2,
+};
+
+pub const MODEL_INST_HQ_5: ModelInfo = ModelInfo {
+    id: "inst_hq_5",
+    name: "Instrumental HQ 5 (No vocals)",
+    description: "Cleanest full instrumental — strips both lead and backing vocals (UVR Inst HQ 5).",
+    keeps_backing: false,
+    file: "UVR-MDX-NET-Inst_HQ_5.onnx",
+    url: "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_5.onnx",
+    sha256: "811cb24095d865763752310848b7ec86aeede0626cb05749ab35350e46897000",
+    config: MdxConfig::INST_HQ_5,
+};
+
+pub const MODEL_INST_HQ_3: ModelInfo = ModelInfo {
+    id: "inst_hq_3",
+    name: "Instrumental HQ 3 (Classic)",
+    description: "Original Open Karaoke model — removes all vocals (UVR Inst HQ 3).",
+    keeps_backing: false,
     file: "UVR-MDX-NET-Inst_HQ_3.onnx",
     url: "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx",
     sha256: "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc",
     config: MdxConfig::INST_HQ_3,
 };
+
+pub const MODELS: &[ModelInfo] = &[MODEL_KARA_2, MODEL_INST_HQ_5, MODEL_INST_HQ_3];
+
+/// Default separation model.
+pub const MODEL: ModelInfo = MODEL_KARA_2;
+
+pub fn model_by_id(id: &str) -> &'static ModelInfo {
+    MODELS.iter().find(|m| m.id == id).unwrap_or(&MODELS[0])
+}
 
 impl MdxConfig {
     /// Samples per model chunk.
@@ -408,19 +452,20 @@ mod tests {
 
     #[test]
     fn stft_round_trip_is_transparent() {
-        let cfg = MdxConfig::INST_HQ_3;
-        let mut st = Stft::new(cfg.n_fft, cfg.hop);
-        let len = cfg.chunk();
-        let x: Vec<f32> = (0..len)
-            .map(|i| ((i as f32 * 0.013).sin() + (i as f32 * 0.0021).cos() * 0.5) * 0.4)
-            .collect();
-        let frames = st.frames(len);
-        assert_eq!(frames, cfg.dim_t);
-        let mut spec = vec![vec![Complex32::new(0.0, 0.0); st.bins()]; frames];
-        st.forward(&x, |t, s| spec[t].copy_from_slice(s));
-        let y = st.inverse(frames, len, |t, s| s.copy_from_slice(&spec[t]));
-        let err = x.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        assert!(err < 1e-4, "max error {err}");
+        for cfg in [MdxConfig::INST_HQ_3, MdxConfig::INST_HQ_5, MdxConfig::KARA_2] {
+            let mut st = Stft::new(cfg.n_fft, cfg.hop);
+            let len = cfg.chunk();
+            let x: Vec<f32> = (0..len)
+                .map(|i| ((i as f32 * 0.013).sin() + (i as f32 * 0.0021).cos() * 0.5) * 0.4)
+                .collect();
+            let frames = st.frames(len);
+            assert_eq!(frames, cfg.dim_t);
+            let mut spec = vec![vec![Complex32::new(0.0, 0.0); st.bins()]; frames];
+            st.forward(&x, |t, s| spec[t].copy_from_slice(s));
+            let y = st.inverse(frames, len, |t, s| s.copy_from_slice(&spec[t]));
+            let err = x.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(err < 1e-4, "n_fft={} max error {err}", cfg.n_fft);
+        }
     }
 
     #[test]

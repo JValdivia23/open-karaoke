@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, errorText, onSyncProgress, type SyncProgress } from "../lib/api";
 import { saveToLibrary } from "../lib/library";
-import { saveCurrentSongToCatalog, switchSource, switchToVocalRemover, transform } from "../lib/loader";
+import { reseparateWithModel, saveCurrentSongToCatalog, switchSource, switchToVocalRemover, transform } from "../lib/loader";
 import { parseLrc } from "../lib/lrc";
 import { formatTime, HARMONIES, keyName, NOTE_NAMES, SCALES } from "../lib/music";
 import { FX_PRESETS, SOUND_KEYS, TUNE_PRESETS, type Preset } from "../lib/presets";
@@ -253,6 +253,7 @@ export function SongPanel() {
   const song = useStore((s) => s.song);
   const patchSong = useStore((s) => s.patchSong);
   const catalog = useStore((s) => s.catalog);
+  const sepModels = useStore((s) => s.sepModels);
   const refreshCatalog = useStore((s) => s.refreshCatalog);
   const toast = useStore((s) => s.toast);
   const info = song?.info;
@@ -514,6 +515,33 @@ export function SongPanel() {
           )}
         </p>
       </Group>
+
+      {sepModels && song.sourceId && (
+        <Group
+          title="Vocal separation"
+          extra={
+            info?.sepModel === "kara_2" && !info.vocalRemoved ? (
+              <span className="badge">Keeps chorus</span>
+            ) : info?.sepModel && !info.vocalRemoved ? (
+              <span className="badge muted">{sepModels.models.find((m) => m.id === info.sepModel)?.id === "inst_hq_5" ? "HQ 5" : "HQ 3"}</span>
+            ) : null
+          }
+        >
+          <Select
+            value={info?.sepModel ?? sepModels.active}
+            options={sepModels.models.map((m) => ({
+              label: `${m.name}${m.installed ? "" : " (~55 MB)"}`,
+              value: m.id,
+            }))}
+            onChange={(v) => {
+              if (v !== info?.sepModel) void reseparateWithModel(v);
+            }}
+          />
+          <p className="help">
+            Switch models to re-separate this track (e.g. keep chorus harmonies or strip all vocals). Saved catalog stems update automatically.
+          </p>
+        </Group>
+      )}
 
       <Group title="Recording">
         {song.originals

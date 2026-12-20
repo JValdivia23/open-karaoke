@@ -7,7 +7,7 @@ mod youtube;
 use audio::analysis::{self, KeyEstimate, ReferenceMelody};
 use audio::decode::ProbedAudio;
 use audio::engine::{self, AudioStatus, Buf, DeviceChoice, DeviceList, Engine, Track};
-use audio::separate::{Growing, GrowingWriter, Separator, MODEL, MODEL_RATE};
+use audio::separate::{model_by_id, Growing, GrowingWriter, Separator, MODELS, MODEL_RATE};
 use catalog::{CatalogData, CatalogStatus, CatalogStore, CatalogTrack, Playlist};
 use ringbuf::traits::Consumer;
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,8 @@ struct Song {
     tempo: f32,
     sr: u32,
     vocal_removed: bool,
+    /// Separation model id that built this song (`"kara_2"`, `"inst_hq_5"`, `"inst_hq_3"`).
+    sep_model: Option<String>,
     /// Length in frames while the separator is still running.
     separating: Option<u64>,
     /// The UI's id for the separation that built this song.
@@ -62,8 +64,8 @@ struct AppState {
     melody: Arc<Mutex<MelodyState>>,
     /// Bumped whenever the loaded audio changes; stale background work is dropped.
     generation: Arc<AtomicU32>,
-    /// The AI model, loaded once and reused for every song.
-    separator: Arc<Mutex<Option<Separator>>>,
+    /// The AI model `(model_id, Separator)`, loaded once and reused until switched.
+    separator: Arc<Mutex<Option<(String, Separator)>>>,
     /// The running separation. Only one runs at a time, so two copies of the
     /// model never compete for memory.
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -82,6 +84,7 @@ struct SongInfo {
     has_guide: bool,
     separating: bool,
     vocal_removed: bool,
+    sep_model: Option<String>,
 }
 
 fn info(song: &Song) -> SongInfo {
@@ -101,6 +104,7 @@ fn info(song: &Song) -> SongInfo {
         has_guide: song.guide.is_some() || song.separating.is_some(),
         separating: song.separating.is_some(),
         vocal_removed: song.vocal_removed,
+        sep_model: song.sep_model.clone(),
     }
 }
 
@@ -190,11 +194,62 @@ async fn yt_download(app: AppHandle, state: State<'_, AppState>, id: String) -> 
 
 // ------------------------------------------------------------------ song --
 
-fn stem_paths(dir: &Path, id: &str) -> Res<(PathBuf, PathBuf)> {
+fn stem_paths(dir: &Path, id: &str, model_id: &str) -> Res<(PathBuf, PathBuf)> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("Invalid source id".into());
     }
-    Ok((dir.join(format!("{id}.instrumental.wav")), dir.join(format!("{id}.vocals.wav"))))
+    // Keep legacy filenames for inst_hq_3 so existing cached stems remain valid.
+    if model_id == "inst_hq_3" {
+        Ok((dir.join(format!("{id}.instrumental.wav")), dir.join(format!("{id}.vocals.wav"))))
+    } else {
+        Ok((
+            dir.join(format!("{id}.{model_id}.instrumental.wav")),
+            dir.join(format!("{id}.{model_id}.vocals.wav")),
+        ))
+    }
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SeparationModelItem {
+    id: String,
+    name: String,
+    description: String,
+    keeps_backing: bool,
+    installed: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SeparationModelsState {
+    active: String,
+    models: Vec<SeparationModelItem>,
+}
+
+fn separation_models_state(state: &AppState) -> SeparationModelsState {
+    let active = state.catalog.lock().unwrap().separation_model.clone();
+    let models = MODELS
+        .iter()
+        .map(|m| SeparationModelItem {
+            id: m.id.to_string(),
+            name: m.name.to_string(),
+            description: m.description.to_string(),
+            keeps_backing: m.keeps_backing,
+            installed: state.dirs.tools.join("models").join(m.file).is_file(),
+        })
+        .collect();
+    SeparationModelsState { active, models }
+}
+
+#[tauri::command]
+fn separation_models(state: State<'_, AppState>) -> SeparationModelsState {
+    separation_models_state(&state)
+}
+
+#[tauri::command]
+fn set_separation_model(state: State<'_, AppState>, model_id: String) -> Res<SeparationModelsState> {
+    state.catalog.lock().unwrap().set_separation_model(&model_id)?;
+    Ok(separation_models_state(&state))
 }
 
 #[derive(Serialize, Clone)]
@@ -235,7 +290,15 @@ struct MelodyUpdate {
 /// the rest is separated in the background ("separate://progress", then
 /// "separate://done" or "separate://error"). Results are cached per source.
 #[tauri::command]
-async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String, id: String, job: u32) -> Res<SongInfo> {
+async fn song_separate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    id: String,
+    job: u32,
+    model: Option<String>,
+    force: Option<bool>,
+) -> Res<SongInfo> {
     state.engine.pause();
     let gen = state.generation.fetch_add(1, Relaxed) + 1;
     // The bump above tells a running separation to stop; wait for it (at
@@ -245,19 +308,35 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
         let _ = blocking(move || handle.join()).await;
     }
     let sr = state.engine.sample_rate();
-    let (inst_wav, vox_wav) = stem_paths(&state.dirs.stems, &id)?;
+    let default_model = state.catalog.lock().unwrap().separation_model.clone();
+    let model_id = model
+        .as_deref()
+        .map(|m| model_by_id(m).id.to_string())
+        .unwrap_or(default_model);
+    let force_resep = force.unwrap_or(false);
+    let (inst_wav, vox_wav) = stem_paths(&state.dirs.stems, &id, &model_id)?;
     let fresh = |s: &AppState| s.generation.load(Relaxed) == gen;
 
-    // Prefer permanent catalog stems (lossless FLAC) over the auto-pruned cache.
-    let (catalog_stems, catalog_mel_info) = {
+    // Prefer permanent catalog stems (lossless FLAC) over the auto-pruned cache
+    // unless the user explicitly requested re-separating with a different model.
+    let (catalog_stems, catalog_mel_info, catalog_model) = {
         let cat = state.catalog.lock().unwrap();
         let stems = cat.find_stems_for_source(&id);
-        let mel_info = cat.find_track_id_for_source(&id).map(|tid| (cat.dir.clone(), tid));
-        (stems, mel_info)
+        let track = cat.data.tracks.iter().find(|t| t.id == id || t.source_id == id);
+        let mel_info = track.map(|t| (cat.dir.clone(), t.id.clone()));
+        let tr_model = track.map(|t| t.sep_model.clone());
+        (stems, mel_info, tr_model)
     };
-    let existing_stems = catalog_stems.or_else(|| (inst_wav.is_file() && vox_wav.is_file()).then_some((inst_wav.clone(), vox_wav.clone())));
+    let use_catalog_stems = !force_resep && catalog_stems.is_some() && (model.is_none() || catalog_model.as_deref() == Some(model_id.as_str()));
+    let existing_stems = if use_catalog_stems {
+        catalog_stems.map(|(i, v)| (i, v, catalog_model.clone().unwrap_or_else(|| model_id.clone())))
+    } else if !force_resep && inst_wav.is_file() && vox_wav.is_file() {
+        Some((inst_wav.clone(), vox_wav.clone(), model_id.clone()))
+    } else {
+        None
+    };
 
-    if let Some((inst_file, vox_file)) = existing_stems {
+    if let Some((inst_file, vox_file, loaded_model)) = existing_stems {
         let (inst, vox, key, melody) = blocking(move || -> Res<_> {
             let inst = audio::decode::decode_file(&inst_file, sr)?;
             let vox = audio::decode::decode_file(&vox_file, sr)?;
@@ -296,6 +375,7 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
             semitones: 0.0,
             tempo: 1.0,
             sr,
+            sep_model: Some(loaded_model),
             ..Default::default()
         };
         state.engine.set_track(None, 0);
@@ -307,13 +387,18 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
     if !audio::separate::AVAILABLE {
         return Err(audio::separate::UNAVAILABLE.into());
     }
-    let resolved_path = if !path.is_empty() {
+    let resolved_path = if !path.is_empty() && Path::new(&path).is_file() {
         PathBuf::from(&path)
     } else {
         let cat_dir = state.catalog.lock().unwrap().dir.clone();
-        catalog::find_source(&cat_dir, &id).ok_or_else(|| "Source audio file not found".to_string())?
+        if let Some(p) = catalog::find_source(&cat_dir, &id) {
+            p
+        } else {
+            // Check cached YouTube audio, or re-download if missing (e.g. re-separating an older catalog song).
+            youtube::download(&app, &state.dirs.tools, &state.dirs.cache, &id).await?
+        }
     };
-    let model = tools::ensure_model(&app, &state.dirs.tools).await?;
+    let model_file = tools::ensure_model_by_id(&app, &state.dirs.tools, &model_id).await?;
     let p = resolved_path.clone();
     let (mix, key) = blocking(move || -> Res<_> {
         let mix = audio::decode::decode_file(&p, MODEL_RATE)?;
@@ -338,6 +423,7 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
             semitones: 0.0,
             tempo: 1.0,
             sr,
+            sep_model: Some(model_id.clone()),
             separating: Some(frames as u64),
             ..Default::default()
         };
@@ -350,9 +436,10 @@ async fn song_separate(app: AppHandle, state: State<'_, AppState>, path: String,
         app: app.clone(),
         job,
         source_id: id,
+        model_id,
         key,
         separator: state.separator.clone(),
-        model,
+        model: model_file,
         mix,
         sr,
         gen,
@@ -375,8 +462,9 @@ struct SeparationJob {
     app: AppHandle,
     job: u32,
     source_id: String,
+    model_id: String,
     key: KeyEstimate,
-    separator: Arc<Mutex<Option<Separator>>>,
+    separator: Arc<Mutex<Option<(String, Separator)>>>,
     model: PathBuf,
     /// Interleaved stereo at [`MODEL_RATE`].
     mix: Vec<f32>,
@@ -424,16 +512,16 @@ impl SeparationJob {
     }
 
     fn separate(self) -> Res<()> {
-        let Self { app, job, source_id, key, separator, model, mix, sr, gen, mut inst_w, mut vox_w, inst_wav, vox_wav, .. } = self;
+        let Self { app, job, source_id, model_id, key, separator, model, mix, sr, gen, mut inst_w, mut vox_w, inst_wav, vox_wav, .. } = self;
         let state = app.state::<AppState>();
         let cached = separator.lock().unwrap().take();
         let mut sep = match cached {
-            Some(sep) => sep,
-            None => Separator::load(&model, MODEL.config)?,
+            Some((id, sep)) if id == model_id => sep,
+            _ => Separator::load(&model, model_by_id(&model_id).config)?,
         };
         let result = Self::stream(&app, &state, &mut sep, job, gen, &mix, sr, &mut inst_w, &mut vox_w);
         // Keep the model loaded for the next song, whatever happened.
-        *separator.lock().unwrap() = Some(sep);
+        *separator.lock().unwrap() = Some((model_id.clone(), sep));
         let (inst_all, vox_all, melody) = result?;
         inst_w.finish();
         vox_w.finish();
@@ -455,7 +543,11 @@ impl SeparationJob {
             let _ = catalog::write_melody(&cat_dir, &track_id, &melody);
             if let Ok((_, _, bytes)) = catalog::write_flac_stems(&cat_dir, &track_id, &inst_all, &vox_all, MODEL_RATE) {
                 let dur = (inst_all.len() / 2) as f64 / MODEL_RATE as f64;
-                let _ = state.catalog.lock().unwrap().mark_stems_ready(&track_id, Some(key), Some(dur), bytes, "flac");
+                let _ = state
+                    .catalog
+                    .lock()
+                    .unwrap()
+                    .mark_stems_ready(&track_id, Some(key), Some(dur), bytes, "flac", Some(&model_id));
                 let _ = app.emit("catalog://updated", ());
             }
         } else {
@@ -524,14 +616,17 @@ impl SeparationJob {
 }
 
 /// Which of these sources already have separated stems on disk (either in the
-/// permanent catalog or the cache, so their songs start instantly).
+/// permanent catalog or the cache for the active separation model).
 #[tauri::command]
 fn stems_cached(state: State<'_, AppState>, ids: Vec<String>) -> Vec<String> {
     let cat = state.catalog.lock().unwrap();
+    let active_model = cat.separation_model.clone();
     ids.into_iter()
         .filter(|id| {
             cat.find_stems_for_source(id).is_some()
-                || stem_paths(&state.dirs.stems, id).map(|(i, v)| i.is_file() && v.is_file()).unwrap_or(false)
+                || stem_paths(&state.dirs.stems, id, &active_model)
+                    .map(|(i, v)| i.is_file() && v.is_file())
+                    .unwrap_or(false)
         })
         .collect()
 }
@@ -730,7 +825,8 @@ async fn audio_open(
         match (removed, id) {
             (false, Some(id)) => {
                 // Same job id, so the UI keeps following its progress.
-                song_separate(app, state.clone(), source, id, job).await?;
+                let cur_model = state.song.lock().unwrap().sep_model.clone();
+                song_separate(app, state.clone(), source, id, job, cur_model, Some(false)).await?;
             }
             _ => {
                 song_vocal_removal(state.clone(), source).await?;
@@ -918,9 +1014,19 @@ async fn catalog_save_track(app: AppHandle, state: State<'_, AppState>, req: Sav
 
     // Check if stems are already in the permanent catalog; if not, compress from
     // cached stems (or currently-loaded song memory) into lossless FLAC.
+    let active_model = {
+        let s = state.song.lock().unwrap();
+        if s.source_id.as_deref() == Some(req.source_id.as_str()) {
+            s.sep_model.clone()
+        } else {
+            None
+        }
+    }
+    .unwrap_or_else(|| state.catalog.lock().unwrap().separation_model.clone());
+
     let need_stems = catalog::find_stems(&cat_dir, &track_id).is_none();
     if need_stems {
-        let (cache_inst, cache_vox) = stem_paths(&state.dirs.stems, &req.source_id)?;
+        let (cache_inst, cache_vox) = stem_paths(&state.dirs.stems, &req.source_id, &active_model)?;
         if cache_inst.is_file() && cache_vox.is_file() {
             let dir = cat_dir.clone();
             let tid = track_id.clone();
@@ -981,6 +1087,7 @@ async fn catalog_save_track(app: AppHandle, state: State<'_, AppState>, req: Sav
         stem_format: "flac".into(),
         stem_bytes: 0,
         has_stems: false,
+        sep_model: active_model,
     };
     let saved = state.catalog.lock().unwrap().upsert_track(track)?;
     // Also persist the extracted reference melody if we have it for this source.
@@ -1285,6 +1392,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             tools_status,
             tools_install,
+            separation_models,
+            set_separation_model,
             search_songs,
             get_lyrics,
             yt_search,

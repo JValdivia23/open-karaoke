@@ -224,7 +224,14 @@ export async function openSong(meta: SongMeta) {
   await buildFrom(originals[0].video, token, undefined, savedCatalog?.id);
 }
 
-async function separateIntoStage(path: string, sourceId: string, token: number, catalogTrackId?: string) {
+async function separateIntoStage(
+  path: string,
+  sourceId: string,
+  token: number,
+  catalogTrackId?: string,
+  modelId?: string,
+  force = false,
+) {
   const existingCatalogId =
     catalogTrackId ?? st().catalog.tracks.find((t) => t.sourceId === sourceId || t.id === sourceId)?.id ?? null;
   st().patchSong({
@@ -236,8 +243,9 @@ async function separateIntoStage(path: string, sourceId: string, token: number, 
     separation: { job: token, fraction: 0, ready: 0, speed: 0 },
   });
   try {
-    const info = await api.songSeparate(path, sourceId, token);
+    const info = await api.songSeparate(path, sourceId, token, modelId ?? null, force);
     if (!isCurrent(token)) return;
+    void st().refreshSepModels();
     const songId = st().song?.meta.id;
     if (songId && !sourceId.startsWith("local_")) {
       const originals = st().song?.originals ?? [];
@@ -247,9 +255,12 @@ async function separateIntoStage(path: string, sourceId: string, token: number, 
     // Cached or catalog songs come back complete; otherwise wait for the head start.
     st().patchSong(info.separating ? { info } : { info, phase: "ready", separation: null });
     if (!st().song?.melody) {
-      api.songMelody().then((m) => {
-        if (isCurrent(token) && m) st().patchSong({ melody: m });
-      }).catch(() => {});
+      api
+        .songMelody()
+        .then((m) => {
+          if (isCurrent(token) && m) st().patchSong({ melody: m });
+        })
+        .catch(() => {});
     }
   } catch (e) {
     if (!isCurrent(token) || errorText(e) === "superseded") return;
@@ -323,6 +334,17 @@ export function listenForSeparation() {
   return () => {
     for (const un of [progress, done, failed, melody]) void un.then((f) => f());
   };
+}
+
+/** Re-separate the currently loaded song using a specific AI separation model. */
+export async function reseparateWithModel(modelId: string) {
+  const song = st().song;
+  if (!song?.sourceId) return;
+  const token = ++loadToken;
+  await api.pause().catch(() => {});
+  resetPitchTrail();
+  st().patchSong({ info: null, melody: null });
+  await separateIntoStage(song.sourcePath ?? "", song.sourceId, token, song.catalogTrackId ?? undefined, modelId, true);
 }
 
 /** Use a different recording of the song (e.g. if the first had an intro). */

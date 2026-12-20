@@ -35,7 +35,9 @@ export function Settings() {
   const prefs = useStore((s) => s.audioPrefs);
   const audio = useStore((s) => s.audio);
   const catalogStatus = useStore((s) => s.catalogStatus);
+  const sepModels = useStore((s) => s.sepModels);
   const refreshCatalog = useStore((s) => s.refreshCatalog);
+  const refreshSepModels = useStore((s) => s.refreshSepModels);
   const toast = useStore((s) => s.toast);
   const set = useStore((s) => s.set);
   const [devices, setDevices] = useState<DeviceList | null>(null);
@@ -45,10 +47,22 @@ export function Settings() {
     if (open) {
       api.audioDevices().then(setDevices).catch(() => setDevices(null));
       void refreshCatalog();
+      void refreshSepModels();
     }
-  }, [open, refreshCatalog]);
+  }, [open, refreshCatalog, refreshSepModels]);
 
   if (!open) return null;
+
+  const setModel = async (modelId: string) => {
+    try {
+      const updated = await api.setSeparationModel(modelId);
+      useStore.setState({ sepModels: updated });
+      const chosen = updated.models.find((m) => m.id === updated.active);
+      toast(`Default separation model: ${chosen?.name ?? updated.active}`, "success");
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
 
   const chooseCatalogDir = async () => {
     try {
@@ -116,6 +130,24 @@ export function Settings() {
             <span>Voice latency</span>
             <b>≈ {Math.round(audio.latencyMs)} ms</b>
           </div>
+        )}
+
+        {sepModels && (
+          <>
+            <h3 style={{ marginTop: 22, fontSize: 16 }}>Vocal separation model</h3>
+            <div className="sub" style={{ marginBottom: 10 }}>
+              Choose whether to keep chorus/backing vocals or remove all vocals completely.
+            </div>
+            <Select
+              value={sepModels.active}
+              options={sepModels.models.map((m) => ({
+                label: `${m.name}${m.installed ? "" : " (downloads on use)"}`,
+                value: m.id,
+              }))}
+              onChange={(v) => void setModel(v)}
+            />
+            <p className="help">{sepModels.models.find((m) => m.id === sepModels.active)?.description}</p>
+          </>
         )}
 
         <h3 style={{ marginTop: 22, fontSize: 16 }}>Local catalog</h3>

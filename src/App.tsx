@@ -241,7 +241,7 @@ export default function App() {
     });
     (async () => {
       const tools = await api.toolsStatus().catch(() => null);
-      await useStore.getState().refreshCatalog();
+      await Promise.all([useStore.getState().refreshCatalog(), useStore.getState().refreshSepModels()]);
       useStore.setState({ tools, view: tools?.ready ? "search" : "setup" });
       await openAudio();
     })();
