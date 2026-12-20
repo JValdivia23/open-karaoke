@@ -51,6 +51,12 @@ export interface ReferenceMelody {
   notes: MelodyNote[];
 }
 
+export interface SyncProgress {
+  stage: string;
+  label: string;
+  fraction: number;
+}
+
 export interface SongInfo {
   duration: number;
   sourceDuration: number;
@@ -225,6 +231,8 @@ export const api = {
   songVocalRemoval: (path: string) => invoke<SongInfo>("song_vocal_removal", { path }),
   songTransform: (semitones: number, tempo: number) => invoke<SongInfo>("song_transform", { semitones, tempo }),
   songMelody: () => invoke<ReferenceMelody | null>("song_melody"),
+  songAutoSyncLyrics: (lyricsText: string | null, trackId: string | null = null) =>
+    invoke<Lyrics>("song_auto_sync_lyrics", { lyricsText, trackId }),
   songUnload: () => invoke<void>("song_unload"),
   play: () => invoke<void>("transport_play"),
   pause: () => invoke<void>("transport_pause"),
@@ -285,6 +293,10 @@ export function onSeparateError(cb: (e: { job: number; message: string }) => voi
 
 export function onSongMelody(cb: (e: { job: number; melody: ReferenceMelody }) => void) {
   return listen<{ job: number; melody: ReferenceMelody }>("song://melody", (e) => cb(e.payload));
+}
+
+export function onSyncProgress(cb: (p: SyncProgress) => void) {
+  return listen<SyncProgress>("sync://progress", (e) => cb(e.payload));
 }
 
 export function onDownloadProgress(cb: (p: { id: string; fraction: number }) => void) {

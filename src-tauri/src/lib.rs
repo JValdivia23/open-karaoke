@@ -593,6 +593,79 @@ fn song_melody(state: State<'_, AppState>) -> Option<ReferenceMelody> {
     state.melody.lock().unwrap().melody.clone()
 }
 
+/// Run local Whisper over the isolated vocal stem and align lyrics word-by-word
+/// into Enhanced LRC, fixing version/bridge timing mismatches or transcribing
+/// from scratch when no lyrics exist.
+#[tauri::command]
+async fn song_auto_sync_lyrics(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lyrics_text: Option<String>,
+    track_id: Option<String>,
+) -> Res<meta::Lyrics> {
+    let model_path = tools::ensure_whisper_model(&app, &state.dirs.tools).await?;
+
+    // Resolve isolated vocal samples: either from a specified catalog track or the active stage song.
+    let (vox, sr, resolved_track_id, resolved_lyrics_text) = if let Some(tid) = track_id {
+        let (stems, existing_lyrics) = {
+            let cat = state.catalog.lock().unwrap();
+            let stems = cat.find_stems_for_source(&tid);
+            let existing = cat.data.tracks.iter().find(|t| t.id == tid).and_then(|t| t.lyrics.clone());
+            (stems, existing)
+        };
+        let Some((_, vox_path)) = stems else {
+            return Err("Separate the song's vocals first before auto-syncing lyrics.".into());
+        };
+        let text = lyrics_text.or_else(|| existing_lyrics.and_then(|l| l.synced.or(l.plain)));
+        let vox = blocking(move || audio::decode::decode_file(&vox_path, MODEL_RATE)).await??;
+        (Arc::new(vox), MODEL_RATE, Some(tid), text)
+    } else {
+        let (guide, sr, source_id, separating, vocal_removed) = {
+            let s = state.song.lock().unwrap();
+            (s.guide.clone(), s.sr, s.source_id.clone(), s.separating.is_some(), s.vocal_removed)
+        };
+        if separating {
+            return Err("Wait for vocal separation to finish before auto-syncing lyrics.".into());
+        }
+        if vocal_removed {
+            return Err("Auto-sync requires the AI-separated vocal stem.".into());
+        }
+        let Some(guide) = guide else {
+            return Err("No isolated vocal stem is loaded.".into());
+        };
+        let cat_tid = source_id.as_deref().and_then(|sid| state.catalog.lock().unwrap().find_track_id_for_source(sid));
+        (guide, sr, cat_tid, lyrics_text)
+    };
+
+    let _ = app.emit(
+        "sync://progress",
+        tools::SyncProgress { stage: "transcribing", label: "Listening to vocals with Whisper…", fraction: 0.02 },
+    );
+
+    let app_cb = app.clone();
+    let lyrics = blocking(move || {
+        audio::align::auto_sync_lyrics(&model_path, &vox, sr, resolved_lyrics_text.as_deref(), move |frac| {
+            let _ = app_cb.emit(
+                "sync://progress",
+                tools::SyncProgress {
+                    stage: "transcribing",
+                    label: "Listening to vocals with Whisper…",
+                    fraction: frac.clamp(0.0, 1.0),
+                },
+            );
+        })
+    })
+    .await??;
+
+    if let Some(tid) = resolved_track_id {
+        let _ = state.catalog.lock().unwrap().update_track(&tid, None, None, None, Some(lyrics.clone()), Some(0.0), None);
+        let _ = app.emit("catalog://updated", ());
+    }
+
+    let _ = app.emit("sync://progress", tools::SyncProgress { stage: "done", label: "Lyrics synced", fraction: 1.0 });
+    Ok(lyrics)
+}
+
 #[tauri::command]
 fn song_unload(state: State<'_, AppState>) {
     state.generation.fetch_add(1, Relaxed);
@@ -1221,6 +1294,7 @@ pub fn run() {
             song_vocal_removal,
             song_transform,
             song_melody,
+            song_auto_sync_lyrics,
             song_unload,
             transport_play,
             transport_pause,

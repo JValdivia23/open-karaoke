@@ -29,6 +29,13 @@ pub fn model_path(dir: &Path) -> PathBuf {
     dir.join("models").join(crate::audio::separate::MODEL.file)
 }
 
+pub const WHISPER_MODEL_FILE: &str = "ggml-small-q5_1.bin";
+pub const WHISPER_MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin";
+
+pub fn whisper_model_path(dir: &Path) -> PathBuf {
+    dir.join("models").join(WHISPER_MODEL_FILE)
+}
+
 fn ytdlp_asset() -> Result<&'static str, String> {
     Ok(match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", _) => "yt-dlp_macos",
@@ -185,6 +192,49 @@ pub async fn ensure_model(app: &AppHandle, dir: &Path) -> Result<PathBuf, String
         return Err("The downloaded AI model was corrupted. Please try again.".into());
     }
     tokio::fs::rename(&tmp, &path).await.map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+#[derive(Serialize, Clone)]
+pub struct SyncProgress<'a> {
+    pub stage: &'a str,
+    pub label: &'a str,
+    pub fraction: f64,
+}
+
+/// Lazily download the local Whisper model for lyrics auto-sync (~190 MB).
+pub async fn ensure_whisper_model(app: &AppHandle, dir: &Path) -> Result<PathBuf, String> {
+    let path = whisper_model_path(dir);
+    if path.is_file() {
+        return Ok(path);
+    }
+    tokio::fs::create_dir_all(path.parent().unwrap()).await.map_err(|e| e.to_string())?;
+    let mut resp = http()
+        .get(WHISPER_MODEL_URL)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Whisper model download failed: {e}"))?;
+    let total = resp.content_length().unwrap_or(0) as f64;
+    let part = path.with_extension("part");
+    let mut file = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+    let mut done = 0f64;
+    let mut last_emit = 0f64;
+    let _ = app.emit("sync://progress", SyncProgress { stage: "downloading", label: "Downloading Whisper model (~190 MB)…", fraction: 0.0 });
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Whisper download interrupted: {e}"))? {
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        done += chunk.len() as f64;
+        if total > 0.0 && (done - last_emit) / total > 0.01 {
+            last_emit = done;
+            let _ = app.emit(
+                "sync://progress",
+                SyncProgress { stage: "downloading", label: "Downloading Whisper model (~190 MB)…", fraction: (done / total).min(1.0) },
+            );
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    tokio::fs::rename(&part, &path).await.map_err(|e| e.to_string())?;
     Ok(path)
 }
 

@@ -167,3 +167,10 @@ export const FileText = (p: SVGProps<SVGSVGElement>) => (
     <path d="M14 3v5h5M9 13h6M9 17h4" />
   </svg>
 );
+
+export const Sparkles = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z" />
+    <path d="M19 3v4M17 5h4M5 17v4M3 19h4" />
+  </svg>
+);

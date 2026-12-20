@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, errorText } from "../lib/api";
+import { api, errorText, onSyncProgress, type SyncProgress } from "../lib/api";
+import { saveToLibrary } from "../lib/library";
 import { saveCurrentSongToCatalog, switchSource, switchToVocalRemover, transform } from "../lib/loader";
 import { parseLrc } from "../lib/lrc";
 import { formatTime, HARMONIES, keyName, NOTE_NAMES, SCALES } from "../lib/music";
 import { FX_PRESETS, SOUND_KEYS, TUNE_PRESETS, type Preset } from "../lib/presets";
 import { useStore, type Tab } from "../lib/store";
 import { db, Group, ms, ParamSlider, ParamToggle, pct, Segmented, Select, semis, Slider, Toggle } from "./Controls";
-import { Bookmark, FileText, Heart } from "./Icons";
+import { Bookmark, FileText, Heart, Sparkles } from "./Icons";
 
 function matches(values: Record<string, number>, params: Record<string, number>) {
   return Object.entries(values).every(([k, v]) => Math.abs((params[k] ?? 0) - v) < 1e-3);
@@ -258,12 +259,42 @@ export function SongPanel() {
   const [semi, setSemi] = useState(0);
   const [tempo, setTempo] = useState(1);
   const [saving, setSaving] = useState(false);
+  const [syncing, setSyncing] = useState<SyncProgress | null>(null);
   const timer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     setSemi(info?.semitones ?? 0);
     setTempo(info?.tempo ?? 1);
   }, [info?.semitones, info?.tempo]);
+
+  const autoSyncLyrics = async () => {
+    if (!song || syncing) return;
+    setSyncing({ stage: "starting", label: "Preparing Whisper…", fraction: 0 });
+    const unlisten = await onSyncProgress((p) => setSyncing(p));
+    try {
+      const existing = song.rawLyrics?.synced ?? song.rawLyrics?.plain ?? null;
+      const lyrics = await api.songAutoSyncLyrics(existing, null);
+      const lines = lyrics.synced ? parseLrc(lyrics.synced) : null;
+      patchSong({
+        rawLyrics: lyrics,
+        userOffset: 0,
+        lyrics: {
+          status: lines?.length || lyrics.plain ? "ready" : "missing",
+          lines: lines?.length ? lines : null,
+          plain: lyrics.plain,
+          instrumental: lyrics.instrumental,
+        },
+      });
+      saveToLibrary(song.meta.id, { lyrics });
+      if (catalogTrack) await refreshCatalog();
+      toast(existing ? "Lyrics re-synced word-by-word with Whisper!" : "Generated word-synced lyrics with Whisper!", "success");
+    } catch (e) {
+      toast(`Auto-sync failed: ${errorText(e)}`, "error");
+    } finally {
+      unlisten();
+      setSyncing(null);
+    }
+  };
 
   if (!song) return null;
 
@@ -447,9 +478,32 @@ export function SongPanel() {
           <div className="val">{`${song.userOffset >= 0 ? "+" : ""}${song.userOffset.toFixed(2)} s`}</div>
           <button onClick={() => nudge(0.1)} title="Lyrics later ( ] )">+</button>
         </div>
+        {!info?.vocalRemoved && info && (
+          <div style={{ marginTop: 10 }}>
+            <button
+              className="btn small primary"
+              style={{ width: "100%" }}
+              disabled={separating || !!syncing}
+              onClick={() => void autoSyncLyrics()}
+              title="Use local Whisper on the isolated vocal stem to fix bridge/version drift and generate word-by-word timing"
+            >
+              <Sparkles />
+              {syncing
+                ? `${syncing.label.replace("…", "")} (${Math.round(syncing.fraction * 100)}%)`
+                : song.rawLyrics?.synced || song.rawLyrics?.plain
+                  ? "Auto-sync lyrics (Whisper)"
+                  : "Generate synced lyrics (Whisper)"}
+            </button>
+            {syncing && (
+              <div className="progress" style={{ marginTop: 8 }}>
+                <div style={{ width: `${Math.max(4, syncing.fraction * 100)}%` }} />
+              </div>
+            )}
+          </div>
+        )}
         <p className="help">
-          The music is separated from the same recording the lyrics are timed to, so they line up on their own. Use{" "}
-          <span className="kbd">[</span> and <span className="kbd">]</span> to fine-tune.
+          If lyrics drift after a bridge or solo (different song edit), click <b>Auto-sync lyrics</b> to align every word directly to this recording. Or nudge manually with{" "}
+          <span className="kbd">[</span> / <span className="kbd">]</span>.
           {song.userOffset !== 0 && (
             <>
               {" "}

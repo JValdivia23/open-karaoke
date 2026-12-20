@@ -34,6 +34,7 @@ crossbeam-channel = "0.5"
 hound = "3"
 flacenc = "0.5"
 signalsmith-stretch = "0.1"
+whisper-rs = "0.16"
 sha2 = "0.10"
 
 [profile.dev]

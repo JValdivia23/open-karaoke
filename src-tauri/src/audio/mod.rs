@@ -1,3 +1,4 @@
+pub mod align;
 pub mod analysis;
 pub mod chain;
 pub mod decode;

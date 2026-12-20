@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { api, errorText, type CatalogTrack, type Playlist } from "../lib/api";
+import { api, errorText, onSyncProgress, type CatalogTrack, type Playlist, type SyncProgress } from "../lib/api";
 import { openCatalogTrack, trackToMeta } from "../lib/loader";
 import { formatTime, keyName } from "../lib/music";
 import { useStore } from "../lib/store";
@@ -15,6 +15,7 @@ import {
   Play,
   Plus,
   Search as SearchIcon,
+  Sparkles,
   Trash,
   Upload,
 } from "./Icons";
@@ -45,6 +46,7 @@ export function Catalog() {
   const [renameVal, setRenameVal] = useState("");
   const [plMenuTrack, setPlMenuTrack] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [syncingTrack, setSyncingTrack] = useState<{ title: string; progress: SyncProgress } | null>(null);
 
   const activePlaylist: Playlist | null = useMemo(() => {
     if (!filter.startsWith("pl:")) return null;
@@ -155,6 +157,22 @@ export function Catalog() {
       toast(`Attached lyrics to "${track.title}"`, "success");
     } catch (e) {
       toast(`Could not load lyrics: ${errorText(e)}`, "error");
+    }
+  };
+
+  const autoSyncTrack = async (track: CatalogTrack) => {
+    if (syncingTrack) return;
+    setSyncingTrack({ title: track.title, progress: { stage: "starting", label: "Preparing Whisper…", fraction: 0 } });
+    const unlisten = await onSyncProgress((progress) => setSyncingTrack({ title: track.title, progress }));
+    try {
+      await api.songAutoSyncLyrics(null, track.id);
+      await refreshCatalog();
+      toast(`Auto-synced lyrics for "${track.title}" (word-by-word LRC saved)`, "success");
+    } catch (e) {
+      toast(`Auto-sync failed: ${errorText(e)}`, "error");
+    } finally {
+      unlisten();
+      setSyncingTrack(null);
     }
   };
 
@@ -354,6 +372,21 @@ export function Catalog() {
           )}
         </div>
 
+        {syncingTrack && (
+          <div className="sync-banner">
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+              <span>
+                <Sparkles style={{ width: 14, height: 14, color: "var(--accent)", verticalAlign: "-2px", marginRight: 6 }} />
+                <b>{syncingTrack.title}</b> · {syncingTrack.progress.label}
+              </span>
+              <b>{Math.round(syncingTrack.progress.fraction * 100)}%</b>
+            </div>
+            <div className="progress">
+              <div style={{ width: `${Math.max(4, syncingTrack.progress.fraction * 100)}%` }} />
+            </div>
+          </div>
+        )}
+
         {visibleTracks.length === 0 ? (
           <div className="catalog-empty">
             <div className="catalog-empty-icon">
@@ -450,6 +483,16 @@ export function Catalog() {
                   >
                     <FileText />
                   </button>
+                  {t.hasStems && (
+                    <button
+                      className="icon-btn"
+                      disabled={!!syncingTrack}
+                      title="Auto-sync lyrics word-by-word with local Whisper"
+                      onClick={() => void autoSyncTrack(t)}
+                    >
+                      <Sparkles />
+                    </button>
+                  )}
 
                   <div style={{ position: "relative" }}>
                     <button
