@@ -84,6 +84,7 @@ jobs:
             - **Selectable AI separation models** — **Karaoke 2** (keep chorus & backing vocals), **Inst HQ 5** (cleanest full instrumental), and **Inst HQ 3**
             - **Ground-truth vocal melody** with a **center-playhead piano roll** (past on left, upcoming original-singer notes on right) and octave-flexible melody-guided scoring
             - **Local Whisper word-level lyrics auto-sync** (`ggml-small-q5_1.bin` + Needleman–Wunsch fuzzy alignment)
+            - **Merged iTunes + Deezer search**, Spanish title cleanup, and YouTube `"- Topic"` channel ranking for better song & lyric matches
             - PipeWire-friendly Linux audio buffer defaults (`Auto`) and non-blocking XRUN handling
           releaseDraft: false
           args: ${{ matrix.args }}

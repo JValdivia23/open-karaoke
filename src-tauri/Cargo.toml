@@ -1,6 +1,6 @@
 [package]
 name = "open-karaoke"
-version = "0.3.1"
+version = "0.3.2"
 description = "Open Karaoke — open-source karaoke studio with real-time autotune"
 authors = ["Open Karaoke contributors"]
 license = "MIT"

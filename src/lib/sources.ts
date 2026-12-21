@@ -30,13 +30,22 @@ export interface Ranked {
   score: number;
 }
 
+function artistMatches(text: string, artistNorm: string, artistWords: string[]) {
+  if (!artistNorm) return false;
+  return text === artistNorm || text === `${artistNorm} topic` || (artistWords.length > 0 && hasAny(text, artistWords));
+}
+
 function common(v: Video, song: SongMeta) {
   const t = norm(v.title);
+  const ch = norm(v.channel);
   const songTitle = norm(song.title);
+  const artistNorm = norm(song.artist);
+  const primaryArtistNorm = norm(song.artist.split(/,|&|\bfeat\b|\bft\./i)[0] ?? "");
+  const artistWords = artistNorm.split(" ").filter((w) => w.length > 2);
   const words = titleWords(song.title);
   const matched = words.filter((w) => t.includes(w)).length / Math.max(1, words.length);
   let score = matched * 40;
-  if (hasAny(t, norm(song.artist).split(" ").filter((w) => w.length > 2))) score += 10;
+  if (artistMatches(t, artistNorm, artistWords) || artistMatches(ch, artistNorm, artistWords)) score += 10;
   for (const w of ALTERED) if (t.includes(w) && !songTitle.includes(w)) score -= 60;
   for (const w of PERFORMED) if (t.includes(w) && !songTitle.includes(w)) score -= 35;
   if (v.duration && song.duration > 0) {
@@ -44,13 +53,16 @@ function common(v: Video, song: SongMeta) {
     score -= d < 4 ? 0 : d < 15 ? (d - 4) * 1.5 : d < 40 ? 16 + (d - 15) * 2 : 80;
   }
   if (v.duration && v.duration > 15 * 60) score -= 100;
-  return { t, score };
+  const chBase = ch.endsWith(" topic") ? ch.slice(0, -6) : "";
+  const isTopic = Boolean(chBase) && (chBase === artistNorm || (Boolean(primaryArtistNorm) && chBase === primaryArtistNorm));
+  return { t, isTopic, score };
 }
 
 export function rankOriginals(videos: Video[], song: SongMeta): Ranked[] {
   return dedupe(videos)
     .map((video) => {
-      let { t, score } = common(video, song);
+      let { t, isTopic, score } = common(video, song);
+      if (isTopic) score += 20;
       if (t.includes("official audio")) score += 25;
       else if (t.includes("official")) score += 10;
       if (t.includes("audio")) score += 5;
